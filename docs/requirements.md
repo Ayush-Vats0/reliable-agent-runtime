@@ -95,6 +95,56 @@ state and release execution holds.
 The runtime shall notify the agent of execution status changes
 through a defined interface.
 
+### FR-19: Execution Admission Control
+
+The Runtime shall evaluate every new Agent action request before authorizing execution.
+
+The admission decision shall be one of:
+- ACCEPT: The request is valid and execution conditions permit processing.
+- REJECT: The request is invalid, unauthorized, or violates an execution policy.
+- HOLD: The request may be valid, but execution is temporarily restricted.
+
+The Agent shall not be able to bypass an admission decision.
+
+### FR-20: Cooldown Management
+
+The Runtime shall support configurable cooldown periods following:
+- Late resolution of an operation after automatic reconciliation is exhausted.
+- Repeated executor failures or simulated executor-health problems.
+
+Cooldown expiration shall make a new request eligible for admission evaluation. It shall not automatically authorize execution.
+
+Version 1 shall use deterministic cooldown values:
+- LATE_RESOLUTION: 30 seconds.
+- EXECUTOR_UNHEALTHY: 60 seconds.
+
+These values are initial prototype parameters, not production-validated thresholds.
+
+### FR-21: Independent Execution Restrictions
+
+The Runtime shall maintain independently identifiable execution restrictions, including:
+- Unresolved-operation hold.
+- Executor-health hold.
+- Active cooldown restriction.
+- Other applicable runtime policy restrictions.
+
+Resolving one restriction shall not automatically release other active restrictions.
+
+Only the Runtime Controller may activate or release these restrictions.
+
+### FR-22: Late Operation Resolution
+
+The Runtime shall support receiving an authoritative status update for an operation previously marked UNRESOLVED.
+If the original execution attempt is subsequently confirmed successful, the Runtime shall verify the expected outcome and update the operation accordingly.
+The Runtime shall preserve the history of the UNKNOWN and UNRESOLVED conditions and record the late resolution.
+
+### FR-23: Operational Warning and Agent Notification
+
+The Runtime shall record an operational warning when an operation is resolved after automatic reconciliation limits have been exhausted 
+or when serious executor-health failures occur.
+The Runtime shall communicate structured operation results and applicable cooldown information to the Agent.
+Internal health diagnostics and recovery-policy reasoning need not be exposed to the Agent.
+
 ## 4. Non-Functional Requirements
 
 ### NFR-01: Determinism
@@ -130,6 +180,8 @@ Version 1 will not implement:
 - Database-backed persistence.
 - Graphical user interfaces.
 - Production financial transaction processing.
+- Actual infrastructure-health monitoring and diagnostic scanner implementation.
+- Dynamic scanner-generated cooldown recommendations.
 
 ## 6. Acceptance Criteria
 
@@ -146,6 +198,13 @@ The project will be considered functionally complete when:
 9. Only the runtime can release execution holds.
 10. Event records provide sufficient information to reconstruct tested execution scenarios.
 11. Automated tests demonstrate the required behavior.
+12. New action requests are evaluated through admission control.
+13. Invalid requests are rejected and temporarily unsafe requests are held.
+14. Cooldown restrictions are applied according to the configured policy.
+15. Cooldown expiration does not automatically release independent execution holds.
+16. A previously UNRESOLVED operation can be resolved through a late authoritative status update.
+17. Late resolution preserves the original operation and attempt history.
+18. The Agent receives structured operation results and applicable cooldown information.
 
 ## 7. Engineering Limitations
 

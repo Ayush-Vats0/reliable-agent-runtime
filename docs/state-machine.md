@@ -38,7 +38,10 @@ The initial lifecycle states are:
 | `FAILED` | The operation has a confirmed failure and no permitted recovery remains. |
 | `UNRESOLVED` | The runtime cannot establish the final outcome within the configured reconciliation limits. |
 
-`COMPLETED`, `FAILED`, and `UNRESOLVED` are terminal states for the current operation.
+`COMPLETED` and `FAILED` are terminal operation states.
+
+`UNRESOLVED` indicates that automatic reconciliation has exhausted its configured limits without establishing the outcome. 
+It is not permanently terminal. A later authoritative status update may resolve the operation.
 
 ### 2.2 Operation Execution Status
 
@@ -63,9 +66,48 @@ Neither status independently authorizes a retry.
 
 An execution hold is a runtime-controlled safety restriction.
 
-For the initial implementation, an unresolved operation places the runtime under hold. While the hold is active, the runtime rejects new agent action submissions.
+For the initial implementation, an unresolved operation places the runtime under hold. While an unresolved-operation hold is active, 
+new Agent action requests receive a HOLD admission decision. The Runtime does not execute or queue these requests. 
+The Agent may resubmit after the restriction is cleared, subject to a fresh admission evaluation.
 
-The hold is not a lifecycle state or an execution status. It is an independent control flag managed exclusively by the Runtime Controller.
+The hold is not a lifecycle state or an execution status. Execution restrictions are maintained as independently identifiable runtime controls managed 
+exclusively by the Runtime Controller. The Runtime evaluates all applicable active restrictions during admission control.
+
+### 2.4 Admission Decision
+
+Every new Agent action request is evaluated by Runtime admission control.
+
+The possible decisions are:
+
+| Decision | Meaning |
+|---|---|
+| `ACCEPT` | The request is valid and execution conditions permit processing. |
+| `REJECT` | The request is invalid, unauthorized, or violates an execution policy. |
+| `HOLD` | Do not execute or queue the request; return a structured response explaining that admission is temporarily restricted. |
+
+The Agent may resubmit later, but every submission must undergo admission evaluation again.
+
+In Version 1, a HOLD decision does not place the request in a queue. 
+The Runtime returns a structured admission response containing the applicable restriction and, where available, the earliest eligible resubmission time. 
+Any subsequent submission is evaluated as a new admission request.
+
+An admission decision is separate from operation lifecycle state and execution status.
+
+### 2.5 Execution Restrictions
+
+The Runtime tracks independently identifiable restrictions:
+
+- Unresolved-operation hold.
+- Executor-health hold.
+- Active cooldown restriction.
+- Other applicable runtime policy restrictions.
+
+Resolving one restriction does not automatically release another.
+
+When an unresolved operation is authoritatively resolved, its associated unresolved-operation hold may be released. 
+Independent executor-health holds, cooldown restrictions, and other policy restrictions remain active until their respective release conditions are satisfied.
+
+Only the Runtime Controller may activate or release these restrictions.
 
 ## 3. Permitted Lifecycle Transitions
 
@@ -87,6 +129,10 @@ The following transitions define the normal execution path and its failure-handl
 | `RECONCILING` | `UNRESOLVED` | Reconciliation limits are exhausted without establishing the outcome. |
 | `RECOVERING` | `READY` | Recovery policy permits another safe execution attempt. |
 | `RECOVERING` | `FAILED` | Recovery is prohibited or retry limits are exhausted. |
+| `UNRESOLVED` | `VERIFYING` | An authoritative late execution result is received and requires postcondition verification. |
+| `VERIFYING` | `COMPLETED` | The late result confirms success and the expected outcome is verified. |
+| `VERIFYING` | `FAILED` | The late result confirms failure and no permitted recovery remains. |
+| `VERIFYING` | `RECOVERING` | The late result confirms failure and recovery evaluation is appropriate. |
 
 The runtime must reject any transition that is not explicitly permitted by the state machine.
 
@@ -207,7 +253,8 @@ The following rules apply:
 5. The hold may be released only after the original operation has been reconciled and the runtime has established a safe condition for continued execution.
 6. The Agent cannot independently release or bypass the hold.
 
-For the first implementation, the hold applies to the entire agent execution flow rather than attempting to distinguish independent concurrent operations.
+Version 1 applies execution restrictions to the sequential runtime as a whole. The Runtime nevertheless tracks each restriction independently, 
+so resolving one restriction does not release another.
 
 ## 8. Bounded Recovery and Reconciliation
 
@@ -227,7 +274,44 @@ When a limit is reached:
 
 The runtime must not enter an infinite retry or reconciliation loop.
 
-## 9. State Machine Invariants
+## 9. Cooldown Management
+
+Version 1 uses deterministic cooldown values:
+
+| Trigger | Cooldown |
+|---|---:|
+| Late operation resolution | 30 seconds |
+| Repeated executor failures or simulated health problems | 60 seconds |
+
+These are initial prototype parameters, not production-validated thresholds.
+
+Cooldown expiration makes a new request eligible for admission evaluation. It does not automatically authorize execution.
+
+The Runtime shall communicate applicable cooldown information to the Agent.
+
+The Agent does not need access to internal health diagnostics or recovery-policy reasoning.
+
+A future monitoring scanner may recommend dynamic cooldown durations. The Runtime Controller retains final authority over admission decisions.
+
+## 10. Late Resolution of Unresolved Operations
+
+An operation in `UNRESOLVED` may receive an authoritative status update after automatic reconciliation has exhausted its limits.
+
+The Runtime shall:
+
+1. Correlate the update with the original operation ID and attempt ID.
+2. Verify the reported execution result.
+3. Verify the expected outcome.
+4. Update the operation lifecycle when the outcome is established.
+5. Preserve the earlier UNKNOWN and UNRESOLVED history.
+6. Record an operational warning.
+7. Apply the late-resolution cooldown policy.
+
+If success is confirmed and the expected outcome is verified, the operation enters `COMPLETED`.
+
+Resolving the operation does not automatically release independent executor-health holds or other active restrictions.
+
+## 11. State Machine Invariants
 
 The following invariants must always hold:
 
@@ -242,10 +326,10 @@ The following invariants must always hold:
 - **SMI-09:** Recovery and reconciliation must be bounded.
 - **SMI-10:** An operation cannot enter `COMPLETED` until its expected outcome has been verified.
 - **SMI-11:** An unresolved operation must retain its execution hold.
-- **SMI-12:** Terminal operation states cannot transition back into active lifecycle states.
+- **SMI-12:** Terminal operation states cannot transition back into active lifecycle states. `UNRESOLVED` is not a terminal state and may transition to VERIFYING following an authoritative late status update.
 - **SMI-13:** An executor-reported success with a failed postcondition verification must not automatically authorize another execution attempt.
 
-## 10. Initial Implementation Constraints
+## 12. Initial Implementation Constraints
 
 The first implementation will use:
 

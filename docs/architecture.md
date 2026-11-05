@@ -44,7 +44,30 @@ Responsibilities:
 The Runtime Controller is the sole authority for execution
 lifecycle management.
 
-### 2.3 Action Validator
+### 2.3 Admission Control
+
+Admission Control evaluates every new Agent action request before execution.
+
+It returns one of three decisions:
+
+- ACCEPT: The request is valid and execution conditions permit processing.
+- REJECT: The request is invalid, unauthorized, or violates an execution policy.
+- HOLD: The request may be valid, but execution is temporarily restricted.
+
+The Runtime Controller enforces the admission decision.
+
+### 2.4 Cooldown and Health Control
+
+This responsibility manages:
+- Cooldown restrictions.
+- Executor-health restrictions.
+- Simulated health conditions.
+- Earliest permitted resumption time.
+
+Cooldown expiration does not automatically authorize execution.
+The Runtime Controller must reevaluate all active restrictions.
+
+### 2.5 Action Validator
 
 Responsibilities:
 - Validate action types and parameters.
@@ -52,7 +75,7 @@ Responsibilities:
 - Check environmental preconditions.
 - Reject invalid requests before execution.
 
-### 2.4 Action Executor
+### 2.6 Action Executor
 
 Responsibilities:
 - Execute validated actions.
@@ -62,7 +85,7 @@ Responsibilities:
 
 The executor does not independently modify runtime lifecycle state.
 
-### 2.5 Recovery Policy
+### 2.7 Recovery Policy
 
 Responsibilities:
 - Evaluate failure classifications.
@@ -71,7 +94,7 @@ Responsibilities:
 - Determine when status reconciliation is required.
 - Reject unsafe recovery attempts.
 
-### 2.6 Event Logger
+### 2.8 Event Logger
 
 Responsibilities:
 - Record operation identifiers.
@@ -82,7 +105,7 @@ Responsibilities:
 
 Logging is observational and must not misrepresent execution outcomes.
 
-### 2.7 Simulated Environment
+### 2.9 Simulated Environment
 
 Responsibilities:
 - Represent the environment in which actions execute.
@@ -163,7 +186,54 @@ While the hold is active:
 - The Runtime Controller coordinates reconciliation.
 - The hold is released only after the required conditions are satisfied.
 
-## 8. Architectural Constraints
+## 8. Admission and Execution Restrictions
+
+Every new Agent action request passes through admission control.
+
+The Runtime evaluates the request and determines whether it should be accepted, rejected, or held.
+
+Execution restrictions are independently tracked.
+
+These include:
+- Unresolved-operation hold.
+- Executor-health hold.
+- Active cooldown restriction.
+- Other applicable runtime policy restrictions.
+
+Resolving one restriction does not automatically release another.
+
+Only the Runtime Controller can release execution restrictions.
+
+## 9. Cooldown Policy
+
+Version 1 uses deterministic cooldown values:
+
+| Trigger | Cooldown |
+|---|---:|
+| Late operation resolution | 30 seconds |
+| Repeated executor failures or simulated health problems | 60 seconds |
+
+These are prototype parameters, not production-validated thresholds.
+
+Cooldown expiration makes a new request eligible for admission evaluation. It does not guarantee acceptance.
+
+A future monitoring scanner may recommend dynamic cooldown durations. The Runtime Controller will retain final authority over execution admission.
+
+## 10. Late Operation Resolution
+
+An operation marked UNRESOLVED may receive an authoritative status update later.
+
+The Runtime shall:
+- Correlate the update with the original operation and attempt identifiers.
+- Verify the expected outcome.
+- Update the operation lifecycle when appropriate.
+- Preserve the earlier UNKNOWN and UNRESOLVED history.
+- Record a late-resolution warning.
+- Apply the applicable cooldown policy.
+
+Resolving an operation does not automatically release independent health restrictions.
+
+## 11. Architectural Constraints
 
 AC-01: The Agent cannot directly access the executor.
 
@@ -181,7 +251,19 @@ AC-07: Execution holds must prevent unsafe subsequent operations.
 
 AC-08: Logging failures must not falsely indicate execution success.
 
-## 9. Initial Implementation Boundary
+AC-09: Every new Agent request must pass through admission control.
+
+AC-10: A HOLD decision must not execute or queue the request.
+
+AC-11: Independent execution restrictions must be tracked and released separately.
+
+AC-12: Cooldown expiration must not bypass admission evaluation.
+
+AC-13: Late operation resolution must preserve operation and attempt history.
+
+AC-14: Late resolution must not automatically release independent restrictions.
+
+## 12. Initial Implementation Boundary
 
 The initial implementation will be:
 - Single-process.
@@ -193,8 +275,9 @@ The initial implementation will be:
 Concurrency, distributed execution, and persistent storage are
 outside the initial implementation scope.
 
-## 10. Future Extensibility
+## 13. Future Extensibility
 
 The architecture should permit replacement of the simulated Agent
 and Environment interfaces without requiring the entire Runtime
 Controller to be redesigned.
+

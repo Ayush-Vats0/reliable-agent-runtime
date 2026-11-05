@@ -325,7 +325,8 @@ It allows the initial project to concentrate on correctness of execution control
 
 - No concurrent operation scheduler is required.
 - No multithreaded execution is required.
-- The global execution hold is sufficient for Version 1.
+- Execution remains sequential, with one active operation at a time. The Runtime independently tracks execution restrictions and 
+  evaluates them during admission control.
 - Concurrency and distributed execution remain future extensions.
 
 ## ADR-009: Separate Logical Operation Identity from Attempt Identity
@@ -365,10 +366,181 @@ It allows the runtime to distinguish duplicate delivery from an authorized retry
 - Status reconciliation can target a specific attempt.
 - The executor must distinguish duplicate attempts from new authorized attempts.
 
+## ADR-010: Runtime-Controlled Admission Control
+
+### Status
+
+Accepted
+
+### Context
+
+The Runtime must evaluate every new Agent action request before allowing it to proceed.
+
+An action may be structurally valid but temporarily unsafe to execute because of an unresolved operation, executor-health condition, active cooldown, 
+or another runtime restriction.
+
+Invalid or unauthorized requests must not reach the executor.
+
+### Decision
+
+The Runtime Controller owns admission control and evaluates every new Agent action request.
+
+Admission control supports three decisions:
+
+- `ACCEPT`: The request is valid and execution conditions permit processing.
+- `REJECT`: The request is invalid, unauthorized, or violates an execution policy.
+- `HOLD`: The request may be valid, but execution is temporarily restricted.
+
+A `HOLD` decision does not queue the request in Version 1. The Runtime returns a structured admission response containing the applicable restriction and, 
+where available, the earliest eligible resubmission time.
+
+Any subsequent submission is evaluated as a new admission request.
+
+The Runtime Controller retains final authority over admission and execution authorization.
+
+### Rationale
+
+Separating admission control from operation lifecycle management allows the Runtime to evaluate new requests independently of the state of previously 
+completed or unresolved operations.
+
+The three decisions distinguish permanent rejection from temporary execution restrictions.
+
+Avoiding request queuing keeps Version 1 sequential and prevents requests from being executed automatically when a restriction expires.
+
+### Consequences
+
+- Every new Agent request passes through admission evaluation.
+- Invalid or unauthorized actions are rejected before execution.
+- Temporarily restricted requests receive a `HOLD` decision.
+- Held requests are not silently queued.
+- The Agent may resubmit after restrictions are cleared.
+- Every resubmission undergoes fresh admission evaluation.
+- The Runtime Controller remains the sole authority for admission decisions.
+
+---
+
+## ADR-011: Independent Execution Holds and Cooldown Policies
+
+### Status
+
+Accepted
+
+### Context
+
+A single global execution-hold flag cannot adequately represent multiple independent reasons that may prevent execution.
+
+For example, an unresolved operation may be resolved while an executor-health problem or cooldown restriction remains active.
+
+Releasing one restriction must not inadvertently release another.
+
+### Decision
+
+The Runtime Controller manages independently identifiable execution restrictions.
+
+Version 1 recognizes the following restriction categories:
+
+- Unresolved-operation hold.
+- Executor-health hold.
+- Active cooldown restriction.
+- Other applicable runtime policy restrictions.
+
+Resolving one restriction does not automatically release any other active restriction.
+
+Version 1 uses deterministic cooldown policies:
+
+| Trigger | Cooldown |
+|---|---:|
+| Late operation resolution | 30 seconds |
+| Repeated executor failures or simulated health problems | 60 seconds |
+
+These values are illustrative prototype parameters and are not production-validated thresholds.
+
+Cooldown expiration makes a new request eligible for admission evaluation. It does not automatically authorize execution.
+
+The Runtime Controller retains final authority over activating, evaluating, and releasing restrictions.
+
+A future monitoring scanner may recommend dynamic cooldown durations, but such recommendations are outside Version 1 scope.
+
+### Rationale
+
+Independent restrictions prevent the resolution of one problem from accidentally removing another safety control.
+
+Deterministic cooldown values make the initial implementation predictable and testable.
+
+Separating cooldown expiration from execution authorization ensures that the Runtime continues to evaluate the complete execution conditions before 
+accepting another request.
+
+### Consequences
+
+- The Runtime must track restriction reasons independently.
+- A restriction may remain active after another restriction has been resolved.
+- Cooldown policies are deterministic in Version 1.
+- Cooldown expiration does not bypass admission control.
+- The Agent receives applicable cooldown information without receiving internal health diagnostics or recovery-policy reasoning.
+- Dynamic cooldown recommendations and actual infrastructure monitoring remain future extensions.
+
+---
+
+## ADR-012: Late Resolution of Previously Unresolved Operations
+
+### Status
+
+Accepted
+
+### Context
+
+Automatic reconciliation may exhaust its configured limits without establishing whether an execution attempt succeeded or failed.
+
+The Runtime must enter `UNRESOLVED` rather than retrying blindly.
+
+However, an authoritative execution result may become available after the operation has entered `UNRESOLVED`.
+
+Treating `UNRESOLVED` as permanently terminal would prevent the Runtime from incorporating this later evidence.
+
+### Decision
+
+`UNRESOLVED` represents exhaustion of automatic reconciliation, not permanent inability to resolve an operation.
+
+The Runtime may process a later authoritative status update for an unresolved operation.
+
+The update must be correlated using the original `operation_id` and `attempt_id`.
+
+The Runtime must verify the reported execution result and the expected outcome before updating the operation's lifecycle state.
+
+If success is confirmed and the expected outcome is verified, the operation transitions to `COMPLETED`.
+
+If failure is confirmed, the Runtime follows the applicable failure and recovery policy.
+
+The Runtime preserves the earlier `UNKNOWN` execution status and `UNRESOLVED` lifecycle history rather than erasing previous events.
+
+Every late resolution produces an operational warning and activates the late-resolution cooldown policy.
+
+Resolving the operation does not automatically release independent executor-health holds or other active restrictions.
+
+### Rationale
+
+Late resolution allows the Runtime to incorporate authoritative evidence without compromising the original retry-safety rules.
+
+Preserving the history maintains traceability of the uncertain execution period and subsequent resolution.
+
+Separating operation resolution from restriction management prevents a successful late result from unintentionally authorizing further execution 
+while other safety conditions remain active.
+
+### Consequences
+
+- `UNRESOLVED` is not a permanently terminal lifecycle state.
+- Late results must be correlated to the original operation and attempt.
+- The expected outcome must be verified before declaring success.
+- Historical execution and lifecycle events remain available.
+- Late resolution generates an operational warning.
+- The late-resolution cooldown is applied.
+- Independent execution restrictions remain effective until their own release conditions are satisfied.
+
 ---
 
 ## Decision Review
 
 These decisions define the initial implementation boundary.
 
-Any proposed change that affects execution authority, operation identity, retry safety, lifecycle transitions, or recovery behavior must be reviewed against the requirements and architecture documents before implementation.
+Any proposed change that affects execution authority, operation identity, retry safety, lifecycle transitions, or recovery behavior 
+must be reviewed against the requirements and architecture documents before implementation.

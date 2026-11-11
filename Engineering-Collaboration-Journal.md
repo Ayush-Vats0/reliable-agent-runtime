@@ -1,0 +1,1383 @@
+
+# Engineering Collaboration Journal
+## Human–AI Co-Development of the Reliable Agent Runtime and Recovery Engine
+
+**Project:** Reliable Agent Runtime and Recovery Engine
+**Repository:** `reliable-agent-runtime`
+**Language:** C++17
+**Initial platform:** Linux — Ubuntu 24.04 / WSL2
+**Journal opened:** 11 November 2026
+**Coverage:** Project inception, Block 1 (Requirements and System Design), Block 1.1 design extensions, Block 2.1 (Data Model and Ownership Design), 
+and Block 2.2 work completed through `ExecutionAttempt`.
+
+---
+
+## How to read this journal
+
+This journal records the engineering collaboration through which the project is being designed and implemented. 
+It is not a raw chat transcript and it is not a claim that every line of code was independently authored by the human contributor.
+
+The entries preserve the important engineering questions, analysis, challenges, decisions, rationale, implementation implications, and learning outcomes. 
+The recurring exchange format is:
+
+- **Human → AI:** the requirement, question, challenge, correction, or constraint raised by the human.
+- **AI → Human:** technical analysis, explanation, alternatives, risks, or implementation assistance supplied by the AI.
+- **Human decision / clarification:** the human's approval, rejection, correction, or additional constraint.
+- **Joint engineering outcome:** the resulting design decision, artefact, or next action.
+- **Learning record:** the concepts understood through the discussion.
+
+The journal is a cleaned technical reconstruction of the substantive discussions, based on the project checkpoints, requirements, architecture, 
+state-machine and ADR documents, and the source files that were created earlier in the project,, before 11 November 2026. It is not a verbatim transcript. 
+Quotation marks are reserved for established project principles or exact technical terms, not reconstructed dialogue.
+
+### Evidence and status conventions
+
+The following milestones are distinct and must not be conflated:
+
+1. **Discussed** — a concept or proposal was examined.
+2. **Agreed / designed** — a decision was accepted.
+3. **Documented** — the decision was recorded in a project document.
+4. **Implemented** — source code was written.
+5. **Reviewed** — source code was examined for correctness and consistency.
+6. **Compiled** — a compiler successfully built the relevant code.
+7. **Tested** — tests were executed and their results observed.
+8. **Committed / pushed** — the human confirmed the repository operation.
+
+A design decision is not proof of implementation. A code review is not proof of compilation. A successful compilation is not proof of correct runtime behaviour. 
+This journal records only the status supported by the project history and supplied artefacts.
+
+---
+
+# Part I — Project inception and engineering problem
+
+## 1. Why build a Reliable Agent Runtime?
+
+### Human → AI: problem framing
+
+The project began with the need to understand and engineer the reliability layer around agentic systems. An agent can decide what action should be performed, 
+but an action entering an environment introduces responsibilities that should not be left entirely to the decision-making agent.
+
+### AI → Human: engineering analysis
+
+Execution reliability requires more than invoking an action. The runtime must validate requests, control execution, track operations, verify outcomes, 
+classify failures, manage retries, reconcile uncertain results, prevent unsafe subsequent actions, and record events.
+
+If all of these responsibilities are embedded in the Agent, decision-making becomes tightly coupled to execution safety. 
+Every Agent implementation would then need to reproduce or depend on its own execution-reliability logic.
+
+### Joint engineering outcome
+
+The project was defined as a **Reliable Agent Runtime and Recovery Engine**: a reliability layer between an autonomous Agent and the environment in 
+which its actions are executed.
+
+The central principle became:
+
+> The Agent decides what to do. The Runtime controls how that action is executed safely.
+
+The Agent proposes actions and specifies expected outcomes. The Runtime validates and controls execution, maintains operation identity and lifecycle, 
+verifies results, coordinates recovery and reconciliation, manages execution holds, and records events.
+
+### Learning record
+
+- Agent decision-making and action execution are different responsibilities.
+- A runtime can be reusable across different Agents if its reliability mechanisms are not embedded in a particular Agent's reasoning strategy.
+- A system boundary should be established around responsibility and authority, not merely around files or classes.
+- The execution layer must not be bypassable by the Agent.
+
+## 2. Deliberate scope: a deterministic engineering prototype
+
+### Human → AI: scope constraint
+
+The initial project should demonstrate reliable execution concepts without introducing the complexity of actual LLM services, distributed infrastructure, 
+or external systems.
+
+### AI → Human: analysis
+
+An actual LLM or external service would add nondeterminism and external dependencies. Distributed execution, concurrency and persistent 
+storage would introduce additional failure modes before the core lifecycle and recovery logic had been validated.
+
+### Joint engineering outcome
+
+Version 1 was scoped as:
+
+- C++17.
+- Single-process and sequential.
+- Synchronous.
+- One actively processed operation at a time.
+- Deterministic simulated environment.
+- Controlled, reproducible fault injection.
+- In-memory operation records.
+- No external LLM inference or agent API.
+
+Explicit exclusions include distributed execution, concurrency, multi-agent coordination, database persistence, GUI, production financial 
+transaction processing, actual infrastructure-health monitoring, dynamic scanner-generated cooldown recommendations, and production-grade fault-tolerance claims.
+
+### Learning record
+
+Scope control is an engineering decision. Reducing the number of simultaneous variables makes it possible to test and reason about the core reliability mechanisms. 
+The prototype must be described honestly: it demonstrates defined behaviour under controlled conditions, not production guarantees.
+
+---
+
+# Part II — Requirements and system design (Block 1)
+
+## 3. Separating Agent and Runtime responsibilities
+
+### Human → AI: architectural question
+
+What should belong to the Agent, and what should be controlled by the Runtime? Could the Agent simply execute its chosen action and handle errors itself?
+
+### AI → Human: analysis
+
+Direct execution would couple decision-making to validation, retries, failure classification, outcome verification, recovery, and logging. 
+It would also permit an Agent to bypass safeguards or modify execution state.
+
+### Joint engineering outcome
+
+The Agent:
+- Generates action requests.
+- Specifies expected outcomes.
+- Receives structured results.
+- Makes subsequent decisions using those results.
+
+The Runtime:
+- Receives and validates requests.
+- Assigns operation identity.
+- Authorizes and coordinates execution.
+- Maintains lifecycle state.
+- Verifies outcomes.
+- Classifies failures.
+- Coordinates recovery and reconciliation.
+- Manages execution holds.
+- Records events and reports structured results.
+
+The Agent communicates with the execution environment exclusively through the Runtime Controller. 
+It cannot directly invoke the Action Executor, independently change lifecycle state, or release execution holds.
+
+### Learning record
+
+A reusable runtime should not depend on the internal decision-making method of a particular Agent. 
+Conversely, an Agent should not need to implement the same execution-safety mechanisms repeatedly.
+
+## 4. Initial component architecture
+
+The first architecture was organised around seven principal components:
+
+| Component | Primary responsibility |
+|---|---|
+| Agent | Decision-making and action requests |
+| Runtime Controller | Central orchestration and execution authority |
+| Action Validator | Action type, parameter, permission and precondition checks |
+| Action Executor | Performs validated actions and reports results |
+| Recovery Policy | Evaluates retry safety, limits and reconciliation requirements |
+| Event Logger | Records significant execution events |
+| Simulated Environment | Maintains deterministic state and supports fault injection |
+
+The later design work introduced more explicit responsibilities for Admission Control, Restriction Registry, Operation Registry, and cooldown/health control. 
+These additions refined the architecture rather than changing its central Agent–Runtime separation.
+
+### Human → AI: responsibility-boundary discussion
+
+The important question was not simply how many classes the project should contain. It was which component owns a responsibility, 
+which component may make a decision, and which component has authority to change state.
+
+### AI → Human: analysis
+
+The Runtime Controller coordinates the components. The Action Executor interacts with the simulated environment but does not control lifecycle state. 
+Recovery Policy evaluates whether recovery is safe; the Runtime enforces the policy decision. 
+Event logging is observational and must not misrepresent execution outcomes.
+
+### Joint engineering outcome
+
+The Runtime Controller was established as the central orchestrator and sole authority for operation lifecycle management and execution holds. 
+Component boundaries were documented in `architecture.md`.
+
+### Learning record
+
+- Coordination does not mean every component's data must be owned by the coordinator.
+- A policy component may recommend or evaluate; the authority component enforces.
+- Observability must not become a hidden source of execution authority.
+- Clear communication boundaries prevent bypass paths.
+
+## 5. Logical operation versus execution attempt
+
+### Human → AI: identity problem
+
+A logical action may need more than one execution attempt. If the same identifier is reused for both the logical request and every executor invocation, 
+how can retries, duplicate submissions and reconciliation be distinguished?
+
+### AI → Human: analysis
+
+A logical operation represents the original action requested by the Agent. An execution attempt represents one invocation of the executor to fulfil that request.
+
+For example:
+
+```text
+operation_id = OP-100
+
+attempt_id = ATT-001   attempt number = 1
+attempt_id = ATT-002   attempt number = 2
+```
+
+Both attempts belong to `OP-100`. The operation identity remains stable while each invocation has its own identity.
+
+### Joint engineering outcome
+
+- Every logical operation receives a unique `operation_id`.
+- Every executor invocation receives a distinct `attempt_id`.
+- Each attempt has an incrementing attempt number within its operation.
+- A retry retains the original operation ID but receives a new attempt ID.
+- Reconciliation targets the exact attempt using both identifiers.
+- Duplicate delivery of the same attempt must be distinguished from an explicitly authorised new retry.
+
+This decision later became ADR-009.
+
+### Learning record
+
+Identity must reflect the domain model. A logical request and an invocation are related, but they are not the same entity. 
+Separate identity makes attempt history, retry semantics and reconciliation precise.
+
+## 6. Execution outcomes: why UNKNOWN is not FAILED
+
+### Human → AI: failure-semantics discussion
+
+What should happen if the executor performs an action but its response is lost? Does a timeout or missing response prove that the action failed?
+
+### AI → Human: analysis
+
+No. A missing response describes what the Runtime knows, not necessarily what happened in the environment. 
+The action may have succeeded, failed, or still be pending. Treating every missing response as failure could cause the Runtime to repeat 
+an action that already took effect.
+
+### Joint engineering outcome
+
+Five execution statuses were defined:
+
+| Status | Meaning |
+|---|---|
+| `NOT_STARTED` | Execution has not begun |
+| `PENDING` | Executor has accepted the operation, but no final result exists |
+| `SUCCEEDED` | Execution completion is confirmed |
+| `FAILED` | Execution failure is confirmed |
+| `UNKNOWN` | The Runtime cannot currently establish the outcome |
+
+`PENDING` and `UNKNOWN` are deliberately different. Neither independently authorises a retry.
+
+### Learning record
+
+A reliable system must distinguish the state of the world from the system's knowledge of that state. 
+Unknown is an epistemic condition: the Runtime lacks sufficient evidence. It is not a synonym for failure.
+
+This decision became ADR-003.
+
+## 7. Reconciliation before retry
+
+### Human → AI: retry-safety question
+
+If an outcome is unknown, should the Runtime simply submit the action again?
+
+### AI → Human: analysis
+
+No. A second submission could duplicate the original effect. The Runtime should query the existing attempt first, using both its operation ID and attempt ID.
+
+### Joint engineering outcome
+
+Reconciliation checks an existing attempt. Retry initiates a new attempt.
+
+The Runtime:
+1. Retains the original operation and attempt identities.
+2. Queries the exact attempt.
+3. Interprets confirmed success, confirmed failure, pending, or still-unknown results.
+4. Continues bounded reconciliation when appropriate.
+5. Enters `UNRESOLVED` when reconciliation limits are exhausted.
+6. Considers a new attempt only after the original outcome and retry safety have been evaluated.
+
+This became ADR-004.
+
+### Learning record
+
+Reconciliation is evidence gathering; retry is a new execution. They must never be treated as interchangeable operations.
+
+## 8. Verification mismatch is not automatically execution failure
+
+### Human → AI: postcondition question
+
+What if the executor reports `SUCCEEDED`, but the expected postcondition is not observed?
+
+### AI → Human: analysis
+
+The executor's report and the Runtime's verification answer different questions. The executor reports its execution result. 
+The Runtime checks whether the expected effect is present. A mismatch does not necessarily prove the action had no effect.
+
+### Joint engineering outcome
+
+The Runtime must:
+- Record executor-reported success.
+- Record failed postcondition verification.
+- Classify the result as an outcome/verification mismatch.
+- Consult Recovery Policy.
+- Avoid automatically repeating the action.
+
+### Learning record
+
+Execution acknowledgement is not equivalent to verified business or environmental outcome. 
+A reliable runtime needs both execution evidence and postcondition verification.
+
+## 9. Lifecycle state machine
+
+### Human → AI: lifecycle-control question
+
+How do we prevent arbitrary changes in the state of an operation and make failure/recovery paths explicit?
+
+### AI → Human: analysis
+
+A state machine defines permitted lifecycle states and transitions. It makes illegal transitions detectable and gives the Runtime a 
+single place to coordinate the operation's progress.
+
+### Joint engineering outcome
+
+The lifecycle states were defined as:
+
+```text
+IDLE
+VALIDATING
+READY
+EXECUTING
+VERIFYING
+RECONCILING
+RECOVERING
+COMPLETED
+FAILED
+UNRESOLVED
+```
+
+The normal successful path is:
+
+```text
+IDLE
+  → VALIDATING
+  → READY
+  → EXECUTING
+  → VERIFYING
+  → COMPLETED
+```
+
+Failure and uncertainty introduce recovery and reconciliation branches. `COMPLETED` and `FAILED` are terminal operation states. 
+`UNRESOLVED` means automatic reconciliation limits have been exhausted; it is not permanently terminal because a later authoritative result may resolve it.
+
+The permitted transitions and conditions were recorded in `state-machine.md`.
+
+### Learning record
+
+A state machine is an executable design constraint, not merely a diagram. The implementation must reject transitions that are not explicitly permitted. 
+Lifecycle state must also remain distinct from execution status.
+
+## 10. Execution holds and bounded recovery
+
+### Human → AI: safety question
+
+What prevents the Agent from submitting another action while an earlier operation has an unknown outcome? How do we prevent infinite retry or reconciliation loops?
+
+### AI → Human: analysis
+
+An unresolved operation can make subsequent actions unsafe. The initial sequential runtime does not have dependency-aware concurrent scheduling, 
+so a conservative execution hold is appropriate. Recovery and reconciliation must also have explicit limits.
+
+### Joint engineering outcome
+
+- Runtime Controller alone activates and releases execution holds.
+- An unresolved operation activates a hold.
+- New Agent requests are not allowed to bypass it.
+- Reconciliation is bounded by configurable limits.
+- Recovery attempts are bounded.
+- Exhausted confirmed-failure recovery leads to `FAILED`.
+- Exhausted uncertain reconciliation leads to `UNRESOLVED`, retaining the hold.
+
+This became ADR-005 and informed the bounded-recovery requirements.
+
+### Learning record
+
+A safety mechanism needs a clear authority, activation condition, release condition and failure behaviour. A loop without limits is not a recovery policy.
+
+---
+
+# Part III — Admission, restrictions and late resolution (Block 1.1)
+
+## 11. Why admission control was made explicit
+
+### Human → AI: new-request problem
+
+The Runtime needs to evaluate every new Agent request, including requests that arrive while other execution restrictions exist. 
+A structurally valid action may still be temporarily unsafe.
+
+### AI → Human: analysis
+
+Validation and admission are related but different. Validation checks the action itself. Admission also considers the current runtime conditions and restrictions.
+
+### Joint engineering outcome
+
+Admission decisions were defined as:
+
+- `ACCEPT` — the request is valid and conditions permit processing.
+- `REJECT` — the request is invalid, unauthorised or violates policy.
+- `HOLD` — the request may be valid, but execution is temporarily restricted.
+
+A HOLD request is neither executed nor queued in V1. The Agent may resubmit later, and every resubmission undergoes fresh admission evaluation.
+
+The Runtime retains final authority. This became ADR-010 and FR-19.
+
+### Learning record
+
+A valid request is not necessarily an admissible request at a particular moment. Temporary restriction must be represented separately from permanent rejection.
+
+## 12. Independent execution restrictions
+
+### Human → AI: restriction-composition problem
+
+A single global hold flag cannot explain multiple independent reasons for preventing execution. 
+If an unresolved operation is resolved, an executor-health restriction or cooldown may still remain active.
+
+### AI → Human: analysis
+
+Restrictions need independent identities and lifecycles. Releasing one restriction must not accidentally release another.
+
+### Joint engineering outcome
+
+V1 tracks independently identifiable restrictions, including:
+
+- Unresolved-operation hold.
+- Executor-health hold.
+- Active cooldown restriction.
+- Other applicable runtime policy restrictions.
+
+Only Runtime Controller may activate or release these restrictions. Resolving one does not automatically release another.
+
+This became ADR-011 and FR-21.
+
+### Learning record
+
+A global boolean loses causal information. Independently identifiable restrictions make it possible to explain why 
+execution is blocked and to release only the restriction whose conditions have been satisfied.
+
+## 13. Cooldown management
+
+### Human → AI: cooldown-policy discussion
+
+The system needs a deterministic pause after certain events, but expiry must not bypass other safety checks.
+
+### AI → Human: analysis
+
+Cooldown is a temporary restriction with a defined expiry. Expiry changes eligibility; it is not an execution authorisation.
+
+### Joint engineering outcome
+
+Version 1 prototype values:
+
+| Trigger | Cooldown |
+|---|---:|
+| Late operation resolution | 30 seconds |
+| Repeated executor failures or simulated health problems | 60 seconds |
+
+These are prototype parameters, not production-validated thresholds. After expiry, a new request becomes eligible for admission evaluation; 
+it is not automatically accepted.
+
+This was recorded in FR-20 and ADR-011.
+
+### Learning record
+
+Time-based eligibility and permission are different. Expiration should cause re-evaluation, not automatic execution.
+
+## 14. Late resolution of unresolved operations
+
+### Human → AI: late-result question
+
+What if the Runtime exhausts automatic reconciliation and enters `UNRESOLVED`, but an authoritative result arrives later?
+
+### AI → Human: analysis
+
+The system must preserve the earlier uncertainty history while allowing the late result to be correlated with the exact original operation and attempt. 
+The Runtime must verify the expected outcome and apply the appropriate warning/cooldown behaviour.
+
+### Joint engineering outcome
+
+The Runtime supports late authoritative status updates for previously unresolved operations. It correlates both identifiers, verifies the reported 
+execution result and expected outcome, updates lifecycle state when appropriate, preserves `UNKNOWN` and `UNRESOLVED` history, records an operational warning, 
+and applies the late-resolution cooldown.
+
+Resolving the operation does not automatically release independent restrictions.
+
+This became ADR-012, FR-22 and part of FR-23.
+
+### Learning record
+
+An automatic process reaching its limit does not prove that the real-world operation can never be resolved. 
+Historical state must be preserved while current knowledge is updated.
+
+---
+
+# Part IV — Formalising the design in project documents
+
+## 15. Requirements, architecture, state machine and ADRs
+
+### Human → AI: documentation objective
+
+The design should not remain scattered across conversation. Requirements, component boundaries, lifecycle rules and important decisions need durable project 
+documents before implementation grows.
+
+### AI → Human: documentation approach
+
+Separate documents serve different purposes:
+
+- `requirements.md` states what the system must do and the conditions for acceptance.
+- `architecture.md` describes components, responsibilities, communication boundaries and architectural constraints.
+- `state-machine.md` defines lifecycle concepts, permitted transitions, failure paths and invariants.
+- `design-decisions.md` records why significant choices were made and what consequences follow.
+
+### Joint engineering outcome
+
+The initial Block 1 documentation set was created:
+
+```text
+docs/
+├── requirements.md
+├── architecture.md
+├── state-machine.md
+└── design-decisions.md
+```
+
+The user confirmed the initial documents were pushed to GitHub on 3 November 2026. Block 1.1 revisions were subsequently approved and incorporated into the 
+authoritative working documents. The current uploaded documents identify themselves as version 0.1.
+
+### Functional requirements
+
+The requirements document contains FR-01 through FR-23, covering action validation, controlled execution, outcome verification, failure classification, 
+bounded recovery, event logging, state management, fault injection, reporting, unknown outcomes, identity, duplicate protection, reconciliation, holds, 
+lifecycle authority, notifications, admission, cooldown, independent restrictions and late resolution.
+
+The acceptance criteria provide 18 functional completion checks. NFRs cover determinism, modularity, bounded execution, maintainability, portability and testability.
+
+### ADR register
+
+The accepted decisions are:
+
+| ADR | Decision |
+|---|---|
+| ADR-001 | Separation of Agent decision-making and reliable execution |
+| ADR-002 | Runtime-controlled execution lifecycle |
+| ADR-003 | Distinguish pending, unknown, success and failure |
+| ADR-004 | Reconcile existing operations before retrying |
+| ADR-005 | Conservative execution hold for unresolved operations |
+| ADR-006 | Deterministic simulated environment |
+| ADR-007 | In-memory operation records for V1 |
+| ADR-008 | Single-process, sequential execution for V1 |
+| ADR-009 | Separate logical operation identity from attempt identity |
+| ADR-010 | Runtime-controlled admission control |
+| ADR-011 | Independent execution holds and cooldown policies |
+| ADR-012 | Late resolution of previously unresolved operations |
+
+### Learning record
+
+Documentation is part of engineering, not a task postponed until the end. Requirements, architecture, state machine and ADRs answer different questions and 
+should remain consistent with each other. ADRs prevent design decisions from becoming undocumented assumptions.
+
+---
+
+# Part V — Block 2.1: Data model and ownership design
+
+## 16. Moving from architecture to data ownership
+
+### Human → AI: implementation-preparation question
+
+Before writing core classes, how should the system's data be divided? Which component owns each record, who may mutate it, 
+and how should current state be distinguished from historical state?
+
+### AI → Human: analysis
+
+Class boundaries should follow responsibility and ownership. A component should own the minimum data and functionality needed to fulfil its responsibility. 
+Avoid both giant classes and unnecessary fragmentation.
+
+### Joint engineering outcome
+
+The guiding principle became:
+
+Each component owns the minimum data and functionality necessary to fulfil its responsibility. 
+Component separation should establish clear boundaries without unnecessarily fragmenting component-level functionality.
+
+Block 2.1 was completed on 9 November 2026.
+
+## 17. Operation owns its attempts
+
+### Human → AI: ownership challenge
+
+Should Runtime Controller own every attempt record directly, or should the logical Operation own its own attempt history?
+
+### AI → Human: analysis
+
+The Operation represents the logical unit of work. Its attempts are the individual invocations made to fulfil that unit of work. 
+Keeping the attempts within Operation preserves their natural association and lets Operation enforce its own invariants. 
+Runtime still needs an operation registry and remains the execution authority.
+
+### Human decision
+
+Operation owns its attempt records. This was explicitly settled and must not be casually reopened during implementation.
+
+### Joint engineering outcome
+
+- Operation owns one `OperationId`.
+- Operation owns its lifecycle state.
+- Operation owns its collection of `ExecutionAttempt` objects.
+- Operation controls attempt creation and numbering.
+- Operation enforces operation-level invariants.
+- Runtime Controller maintains the operation registry and authorises/co-ordinates lifecycle and execution actions.
+- ExecutionAttempt maintains its own current execution status.
+- Event Logger stores historical events.
+- Executor reports results but cannot directly mutate attempts.
+
+### Learning record
+
+Data ownership and execution authority are not the same. Operation owns its records; Runtime owns the authority to coordinate and authorise execution. 
+A component can enforce local invariants without becoming the system-wide authority.
+
+## 18. Event history versus current state
+
+### Human → AI: history-design question
+
+Should current status and historical events be stored in the same place? Who writes events when Runtime authorises another component to change something?
+
+### AI → Human: analysis
+
+Current state is needed for decisions; historical events are needed to reconstruct what happened. They have different purposes and mutation rules. 
+The component performing a state change should append its event, while Runtime authorisation should not create duplicate records.
+
+### Joint engineering outcome
+
+The Event Logger is a centralised append-only historical collection with logical component-oriented event domains:
+
+- `RuntimeEvents`
+- `RestrictionRegistryEvents`
+- `AdmissionControlEvents`
+- `OperationRegistryEvents`
+- `ExecutorEvents`
+- `RecoveryPolicyEvents`
+
+These are logical schemas, not separate physical databases.
+
+Event records include Event ID, timestamp, event type, `source_component`, `authorized_by` where applicable, correlation identifiers and event data.
+
+Rules:
+- Components append to their own event domains.
+- Runtime may cross-read but does not have unrestricted write authority.
+- The component performing the state change appends the event.
+- Runtime authorisation does not produce a duplicate event.
+- Corrections append a new event referencing the original; the original is preserved.
+- V1 uses in-memory records; hash chaining is deferred.
+
+### Learning record
+
+Current state answers “what is true now?” Event history answers “what happened, in what order, and under whose authority?” 
+Append-only history supports auditability and reconstruction without making historical records the mutable source of current truth.
+
+## 19. Restriction Registry and Admission Control boundaries
+
+### Human → AI: responsibility question
+
+Should the Restriction Registry decide whether a request is admissible, or should Admission Control do so? Should Runtime repeat the policy evaluation?
+
+### AI → Human: analysis
+
+The Registry should manage restriction records and assess their active blocking properties. 
+Admission Control should evaluate action quality and admission policy when no blocking restriction prevents the request from proceeding.
+Runtime coordinates the flow and retains authority.
+
+### Joint engineering outcome
+
+- Runtime owns Restriction Registry as an internal member.
+- Registry encapsulates current restriction records and validates record changes.
+- Runtime authorises evidence-dependent activation and release.
+- Registry validates identity, status, version, permitted transition and record integrity.
+- Registry processes deterministic expirations before returning active restrictions and blocking properties.
+- `eligible=true` means the request may proceed to Admission Control; it does not authorise execution.
+- If a blocking restriction exists, Runtime returns `HOLD` and does not invoke Admission Control.
+- If restrictions clear, Admission Control evaluates and returns `ACCEPT`, `REJECT` or `HOLD`.
+- Runtime validates the response's integrity and applicability without repeating the admission policy evaluation.
+
+### Restriction record
+
+```text
+restriction_id
+restriction_type
+status
+created_at
+expires_at (optional)
+version
+activation_reason
+```
+
+Statuses:
+
+```text
+ACTIVE
+RELEASED
+EXPIRED
+```
+
+An ACTIVE restriction can transition only to RELEASED or EXPIRED. Those terminal statuses are immutable. 
+A modification requires an expected version matching the current version; otherwise it is rejected as `STALE_RECORD`. 
+Version increments only after successful modification.
+
+### V1 restriction behaviour
+
+- Unresolved-operation hold does not time-expire.
+- Executor-health hold does not automatically expire in V1.
+- Cooldown expires deterministically and idempotently.
+- Resolving one restriction does not release independent restrictions.
+
+### Learning record
+
+A registry maintains the integrity and lifecycle of records. Admission Control evaluates the request. 
+Runtime coordinates and authorises. Separating these responsibilities avoids duplicate policy evaluation and prevents record management from silently 
+becoming execution authority.
+
+## 20. Why continuous monitoring was excluded
+
+### Human → AI: scope question
+
+Would it be useful to add a continuous scanner that monitors executor health and activates restrictions asynchronously?
+
+### AI → Human: analysis
+
+Such a scanner may be a useful future extension, but it adds asynchronous restriction activation and monitoring behaviour that is not necessary for 
+the sequential deterministic V1. The current design can assess restrictions at the admission boundary and use deterministic simulated health conditions.
+
+### Joint engineering outcome
+
+V1 excludes continuous monitoring, predictive analytics, automated repair, dynamic monitoring frequency and asynchronous restriction activation. 
+One formal restriction assessment before admission is sufficient for the current sequential single-process model.
+
+### Learning record
+
+An extension can be architecturally plausible and still be out of scope. V1 should implement the smallest coherent design that satisfies the requirements. 
+Future extensibility does not justify implementing future complexity prematurely.
+
+---
+
+# Part VI — Block 2.2: Enumerations and core structures
+
+## 21. Why `enum class`?
+
+### Human → AI: type-design question
+
+How should lifecycle state, execution status and admission decision be represented in C++?
+
+### AI → Human: analysis
+
+Strongly typed enumerations keep each state domain distinct and prevent accidental implicit conversion to integers or collisions between enumerator 
+names in the surrounding scope.
+
+### Joint engineering outcome
+
+Three separate enum classes were implemented in namespace `runtime`:
+
+```cpp
+enum class LifecycleState
+{
+    IDLE,
+    VALIDATING,
+    READY,
+    EXECUTING,
+    VERIFYING,
+    RECONCILING,
+    RECOVERING,
+    COMPLETED,
+    FAILED,
+    UNRESOLVED
+};
+
+enum class ExecutionStatus
+{
+    NOT_STARTED,
+    PENDING,
+    SUCCEEDED,
+    FAILED,
+    UNKNOWN
+};
+
+enum class AdmissionDecision
+{
+    ACCEPT,
+    REJECT,
+    HOLD
+};
+```
+
+The three types represent three different dimensions and must not be collapsed into one enumeration.
+
+### Learning record
+
+`enum class` is useful when a value belongs to a defined domain. Separate enum types make invalid cross-domain assignments harder to express 
+and improve interface clarity.
+
+## 22. Strongly typed identifier wrappers
+
+### Human → AI: type-safety question
+
+Would aliases of `std::string` be sufficient for operation, attempt, restriction and event IDs?
+
+### AI → Human: analysis
+
+Aliases do not create distinct types. If two aliases both resolve to `std::string`, the compiler cannot protect against accidentally passing an attempt ID 
+where an operation ID is expected.
+
+### Joint engineering outcome
+
+Four distinct wrappers were designed and implemented:
+
+- `OperationId`
+- `AttemptId`
+- `RestrictionId`
+- `EventId`
+
+Agreed design properties:
+- Private `std::string value`.
+- Explicit constructor from `const std::string&`.
+- Empty identifier rejected with `std::invalid_argument`.
+- `getValue()` returns `const std::string&`.
+- Copy assignment deleted.
+- Move assignment deleted.
+- Copy construction allowed.
+- Equality and inequality compare stored values.
+- No default constructor is provided.
+
+### C++ concepts learned
+
+**`explicit`:** prevents an implicit conversion from a string to an ID wrapper. It does not, by itself, make the object immutable.
+
+**Private storage and getter:** prevent callers from directly changing the stored value through the public interface.
+
+**Deleted assignment:** prevents replacing an already constructed identifier through assignment.
+
+**Copy construction:** remains allowed because copying an identifier value does not create a new identity; two objects can represent the same identifier value.
+
+**Equality:** compares values. It does not enforce uniqueness. Uniqueness must be guaranteed by identifier generation and registry registration.
+
+**Hash support:** deferred until a hash-based container is actually required.
+
+### Repository status
+
+The user corrected formatting/indentation and confirmed the identifier code was pushed to GitHub on 10 November 2026. 
+This confirmation does not establish compilation or test success.
+
+---
+
+# Part VII — ExecutionAttempt: ownership, encapsulation and transition rules
+
+## 23. Why a separate `ExecutionAttempt` class?
+
+### Human → AI: modelling question
+
+How should one executor invocation be represented so that identity and association cannot be changed, while status can evolve under controlled conditions?
+
+### AI → Human: analysis
+
+An attempt needs stable identity and a controlled mutable status. It should not be freely created by arbitrary components, 
+and external code should not be able to mutate its status directly. Operation owns the attempt and should be the only component allowed to create it or 
+request its status transition.
+
+### Joint engineering outcome
+
+`ExecutionAttempt` was implemented with these fields:
+
+```cpp
+AttemptId attempt_id;
+OperationId operation_id;
+std::uint32_t attempt_number;
+ExecutionStatus status;
+```
+
+All fields are private.
+
+The first three are immutable after construction through the public interface. Status is mutable only through the private controlled update method.
+
+## 24. Understanding the structure of `execution_attempt.hpp`
+
+The following table records the purpose of each structural section. It is based on the reviewed header and the accompanying explanation.
+
+| Section | Purpose |
+|---|---|
+| Includes | Supplies integer type, move support and identifier/status types |
+| Forward declaration | Avoids unnecessary dependency on the full `Operation` definition |
+| Private members | Protects attempt identity, operation association, attempt number and status |
+| Private constructor | Restricts creation to `Operation` |
+| Private update method | Enforces controlled status changes |
+| Friendship | Grants `Operation` access to the private constructor and update method |
+| Deleted copy operations | Prevents duplicate independently mutable representations |
+| Move constructor | Allows container relocation through move construction |
+| Deleted move assignment | Prevents replacement of an existing attempt object |
+| Public getters | Allow read-only inspection without exposing mutation |
+
+### 24.1 Includes
+
+The header includes:
+
+```cpp
+#include <cstdint>
+
+#include "attempt_id.hpp"
+#include "operation_id.hpp"
+#include "execution_status.hpp"
+```
+
+`<cstdint>` supplies `std::uint32_t` for the attempt number. The other headers supply the strongly typed identifiers and execution-status enum used in the 
+class declaration.
+
+The header uses only the types it needs. It does not include the full `Operation` definition because a forward declaration is sufficient for the friendship declaration.
+
+### 24.2 Forward declaration
+
+```cpp
+class Operation;
+```
+
+A forward declaration tells the compiler that `Operation` is a class type. It avoids requiring the complete class definition in this header.
+
+This reduces unnecessary header dependency and helps prevent circular include relationships. The full definition is needed only where the implementation requires it.
+
+### 24.3 Private members
+
+```cpp
+AttemptId attempt_id;
+OperationId operation_id;
+std::uint32_t attempt_number;
+ExecutionStatus status;
+```
+
+These members preserve the attempt's identity, association, ordering and current execution state.
+
+They are private so callers cannot directly replace the attempt identity or bypass the status-transition rules.
+
+### 24.4 Private constructor
+
+```cpp
+ExecutionAttempt(
+    const AttemptId& attempt_id,
+    const OperationId& operation_id,
+    std::uint32_t attempt_number
+);
+```
+
+The constructor is private because Operation owns attempt creation. This makes the ownership decision enforceable through C++ access control rather than relying 
+only on comments or convention.
+
+The constructor initializes status to `NOT_STARTED` and rejects an attempt number of zero.
+
+### 24.5 Private update method
+
+```cpp
+bool tryUpdateStatus(ExecutionStatus new_status);
+```
+
+This method is the controlled mutation boundary for attempt status. It checks the transition against the current status and changes the member 
+only if the transition is allowed.
+
+Returning `false` for an anticipated invalid transition avoids mutating the object and avoids treating every invalid request as an exceptional program failure.
+
+### 24.6 Friendship
+
+```cpp
+friend class Operation;
+```
+
+Friendship grants Operation access to the private constructor and private update method.
+
+It does not make Operation's members public, and it does not grant friendship to every class that Operation uses. 
+In particular, the standard library allocator used by `std::vector` does not inherit Operation's friendship.
+
+### 24.7 Deleted copy operations
+
+```cpp
+ExecutionAttempt(const ExecutionAttempt&) = delete;
+ExecutionAttempt& operator=(const ExecutionAttempt&) = delete;
+```
+
+Copying an attempt could create two independently mutable objects that claim to represent the same attempt identity and status history. 
+The design therefore prohibits copying.
+
+### 24.8 Move constructor
+
+```cpp
+ExecutionAttempt(ExecutionAttempt&&) = default;
+```
+
+Move construction allows an attempt object to be transferred into or relocated within an owning container without copying it.
+
+### 24.9 Deleted move assignment
+
+```cpp
+ExecutionAttempt& operator=(ExecutionAttempt&&) = delete;
+```
+
+Move assignment is prohibited because it could replace the identity and contents of an already existing attempt object.
+
+### 24.10 Public getters
+
+```cpp
+const AttemptId& getAttemptId() const;
+const OperationId& getOperationId() const;
+std::uint32_t getAttemptNumber() const;
+ExecutionStatus getStatus() const;
+```
+
+These provide read-only inspection. The identifier getters return const references to avoid unnecessary copies and to prevent modification through 
+the returned reference. The enum and integer values are returned by value.
+
+## 25. The `std::vector` private-constructor issue
+
+### Human → AI: implementation question
+
+If Operation is a friend of `ExecutionAttempt`, can it call `attempts.emplace_back(...)` when the constructor is private?
+
+### AI → Human: C++ analysis
+
+Not necessarily. `emplace_back` delegates object construction to the allocator. The allocator is not a friend of `ExecutionAttempt`, 
+so it cannot access the private constructor merely because the call originated in a friend class.
+
+### Joint engineering outcome
+
+The proposed approach is for Operation to construct a temporary directly, where its friendship grants access, and then move that object into the vector:
+
+```cpp
+ExecutionAttempt attempt(
+    attempt_id,
+    operation_id,
+    attempt_number
+);
+
+attempts.push_back(std::move(attempt));
+```
+
+This relies on the public move constructor. The exact container and move behaviour must be confirmed by compilation when the Operation implementation is written.
+
+### Learning record
+
+C++ access control applies to the context that actually performs construction. Friendship is not transitive and does not transfer through a library allocator. 
+This is a concrete example of how a design decision about encapsulation affects container implementation.
+
+## 26. ExecutionAttempt status-transition model
+
+### Human → AI: transition question
+
+Which transitions should an individual attempt permit? Should `UNKNOWN` be final? Can a failed or successful attempt be reset for a retry?
+
+### AI → Human: analysis
+
+An attempt is one invocation. A retry is a different invocation and must have a new attempt identity. 
+An unknown outcome can later be resolved by an authoritative result. Confirmed success and failure are final for that attempt.
+
+### Joint engineering outcome — V1 model locked
+
+| Current status | Permitted next status |
+|---|---|
+| `NOT_STARTED` | `PENDING` |
+| `PENDING` | `SUCCEEDED`, `FAILED`, `UNKNOWN` |
+| `UNKNOWN` | `SUCCEEDED`, `FAILED` |
+| `SUCCEEDED` | No further transition |
+| `FAILED` | No further transition |
+
+Explicitly prohibited:
+- `NOT_STARTED → FAILED`.
+- Any transition out of `SUCCEEDED`.
+- Any transition out of `FAILED`.
+- Resetting an old attempt to reuse it for a retry.
+
+A retry creates a new attempt under the same logical Operation.
+
+The user explicitly locked this transition model for **Version 1**.
+
+### Important edge case
+
+If executor invocation fails before acceptance or start, it must be handled explicitly at the Runtime boundary. 
+It must not be represented as a confirmed execution failure by inventing a `NOT_STARTED → FAILED` transition. 
+More sophisticated treatment is deferred to a later version.
+
+## 27. `tryUpdateStatus()` implementation
+
+The method was implemented in `execution_attempt.cpp` using a `switch` on the current status.
+
+Its behaviour:
+- `NOT_STARTED` accepts only `PENDING`.
+- `PENDING` accepts `SUCCEEDED`, `FAILED` or `UNKNOWN`.
+- `UNKNOWN` accepts authoritative `SUCCEEDED` or `FAILED`.
+- `SUCCEEDED` and `FAILED` reject all updates.
+- Invalid transitions return `false` without mutation.
+- Valid transitions update `status` and return `true`.
+
+The constructor rejects `attempt_number == 0` using `std::invalid_argument`. The initial status is always `NOT_STARTED`.
+
+### Review status at journal opening
+
+The user supplied `execution_attempt.hpp` and `execution_attempt.cpp`. The implementation was reviewed. The constructor, initial status, zero validation, getters, 
+transition switch, terminal-state handling and invalid-transition return behaviour were judged consistent with the agreed V1 model.
+
+**Compilation and tests have not been confirmed.** The user has not confirmed that the ExecutionAttempt files have been pushed.
+
+---
+
+# Part VIII — Source inspection notes and verification discipline
+
+## 28. Follow-up corrections identified in the supplied identifier headers
+
+During preparation of this journal, the uploaded source files were inspected directly. That inspection found a source-level issue that should be corrected 
+before treating the identifier wrappers as build-ready.
+
+In the supplied `attempt_id.hpp`, `event_id.hpp` and `restriction_id.hpp`, the equality and inequality operators are declared with an `OperationId` parameter 
+rather than the corresponding wrapper type. For example, `AttemptId` currently shows:
+
+```cpp
+bool operator==(const OperationId& other) const;
+bool operator!=(const OperationId& other) const;
+```
+
+The same parameter-type mismatch appears in the supplied `EventId` and `RestrictionId` headers. Those headers also do not include or forward-declare `OperationId`, 
+so the type is not declared in those files as supplied.
+
+The intended signatures should compare like identifier types:
+
+```cpp
+// AttemptId
+bool operator==(const AttemptId& other) const;
+bool operator!=(const AttemptId& other) const;
+
+// EventId
+bool operator==(const EventId& other) const;
+bool operator!=(const EventId& other) const;
+
+// RestrictionId
+bool operator==(const RestrictionId& other) const;
+bool operator!=(const RestrictionId& other) const;
+```
+
+This is a source-inspection finding, not a claim that a compiler has produced these diagnostics. It should be raised in the next implementation session, 
+corrected by the human, and then verified through compilation and tests. The journal does not silently rewrite the supplied source files.
+
+## 29. Verification status at 11 November 2026
+
+| Artefact / activity | Status supported by current record |
+|---|---|
+| Block 1 requirements and design documents | Created; initial set confirmed pushed |
+| Block 1.1 documentation refinements | Approved and present in current working documents |
+| Strongly typed identifier headers | Written; user confirmed push |
+| Enum headers | Written |
+| `execution_attempt.hpp` | Written and reviewed |
+| `execution_attempt.cpp` | Written and reviewed |
+| Identifier equality-signature issue | Identified by source inspection; correction pending |
+| CMake build of current code | Not confirmed |
+| CTest or other automated tests | Not confirmed |
+| ExecutionAttempt push | Not confirmed |
+| Runtime behaviour | Not yet demonstrated |
+
+This table is intentionally conservative. It prevents a design or review milestone from being misrepresented as a verified implementation milestone.
+
+---
+
+# Part IX — Current implementation inventory and next work
+
+## 30. Source files supplied by 11 November 2026
+
+The supplied implementation artefacts include:
+
+```text
+admission_decision.hpp
+attempt_id.hpp
+event_id.hpp
+execution_attempt.hpp
+execution_status.hpp
+lifecycle_state.hpp
+operation_id.hpp
+restriction_id.hpp
+execution_attempt.cpp
+```
+
+The project documentation includes:
+
+```text
+docs/
+├── architecture.md
+├── design-decisions.md
+├── requirements.md
+└── state-machine.md
+```
+
+The exact repository paths should be checked against the local repository when implementation resumes; this inventory records the supplied filenames, 
+not a fresh filesystem audit of the Git repository.
+
+## 31. Block 2 roadmap
+
+Block 2 is the Core Types and Data Model phase.
+
+| Sub-block | Subject | Status at journal opening |
+|---|---|---|
+| 2.1 | Data model and ownership design | Complete |
+| 2.2 | Enumerations and core structures | In progress |
+| 2.2.1–2.2.3 | Lifecycle, execution and admission enums | Written |
+| Identifier wrappers | Strongly typed IDs | Written; source correction identified for three comparison signatures |
+| ExecutionAttempt | Attempt model and status transitions | Written and reviewed |
+| 2.2.4 | Operation data model | Next |
+| 2.3 | Interfaces and contracts | Pending |
+| 2.4 | CMake configuration | Pending in this phase |
+| 2.5 | First buildable program | Pending |
+
+## 32. Next design discussion: Operation data model
+
+Operation is expected to own:
+- One `OperationId`.
+- Its logical lifecycle state.
+- Its collection of `ExecutionAttempt` objects.
+
+Operation is expected to control:
+- Attempt creation.
+- Attempt numbering.
+- Operation-level invariants.
+- Controlled attempt-status updates after Runtime authorisation.
+
+The design must preserve the distinction:
+- Runtime Controller authorises and coordinates.
+- Operation owns its records and enforces operation-level invariants.
+- ExecutionAttempt enforces its local status-transition invariant.
+
+The next discussion should decide the Operation data members, attempt container, constructor/access rules, getters, attempt creation contract, 
+attempt lookup and status-update contract before writing the full class.
+
+The settled decision that Operation owns attempts must not be reopened without a genuinely new requirement.
+
+---
+
+# Part X — Collaboration method and engineering accountability
+
+## 33. How this project is being constructed
+
+This project is being developed through an iterative human–AI engineering process.
+
+The human contributor:
+- Defines project goals and constraints.
+- Asks design and implementation questions.
+- Challenges assumptions and proposals.
+- Clarifies requirements and edge cases.
+- Approves or rejects design decisions.
+- Writes and assembles source code.
+- Runs builds and tests.
+- Reviews results and decides whether the implementation meets the intended design.
+
+The AI assistant:
+- Explains engineering concepts.
+- Analyses design alternatives and trade-offs.
+- Identifies risks and edge cases.
+- Helps structure requirements and architecture.
+- Proposes code and implementation patterns.
+- Reviews supplied code.
+- Helps interpret compiler and test results.
+- Maintains technical continuity across the project.
+
+The joint outcome is not simply AI-generated code. It is an agreed design and an implementation whose correctness must be established through human-directed review, 
+compilation, testing and evidence.
+
+## 34. Why the dialogue matters
+
+The project has involved genuine design questions rather than a single instruction to generate an application. Examples include:
+
+- Why separate Agent decision-making from execution reliability?
+- Why are logical operation identity and attempt identity different?
+- Why is UNKNOWN not equivalent to FAILED?
+- Why reconcile before retrying?
+- Why is a verification mismatch not automatically an execution failure?
+- Who has authority to change lifecycle state?
+- Why must restrictions be independent?
+- Why should an Operation own its attempts?
+- Why should an attempt be non-copyable?
+- Why does a private constructor interact unexpectedly with `std::vector::emplace_back()`?
+- How should local invariants and Runtime authority coexist?
+
+These discussions are part of the engineering work. The journal preserves the reasoning and decisions so that the final application can be explained, 
+reviewed and defended.
+
+## 35. Attribution and honesty
+
+This journal should not claim that the human independently authored all code or that the AI independently engineered the complete application. 
+It should identify the respective contributions accurately.
+
+AI assistance with implementation does not eliminate the human's engineering contribution. 
+Requirements ownership, architecture review, trade-off evaluation, decision approval, implementation oversight, debugging, testing and 
+accountability are meaningful engineering activities.
+
+Likewise, the journal must not exaggerate the human contribution or conceal AI assistance. The value is in demonstrating responsible, 
+technically informed collaboration and the ability to direct and validate AI-assisted engineering work.
+
+---
+
+# Part XI — Daily journal protocol from 12 November 2026 onward
+
+## 36. End-of-session entry format
+
+At the end of each substantial project session, append a dated entry using this structure:
+
+```markdown
+---
+
+# Daily Engineering Record — YYYY-MM-DD
+
+## 1. Session objectives
+
+## 2. Human → AI: questions, requirements and challenges
+
+## 3. AI → Human: analysis, explanations and alternatives
+
+## 4. Human decisions, corrections and clarifications
+
+## 5. Joint engineering outcomes
+
+## 6. Technical concepts and learning
+
+## 7. Design decisions and rationale
+
+## 8. Code / structures / interfaces discussed or implemented
+
+## 9. Review, build and test evidence
+
+## 10. Open issues and risks
+
+## 11. Next session checkpoint
+```
+
+Not every heading needs a long entry every day. If a category was not addressed, state that it was not applicable or omit the detail. 
+Do not invent activity to fill the template.
+
+## 37. Rules for maintaining journal quality
+
+1. Append new entries chronologically; do not silently rewrite earlier history.
+2. Correct historical errors transparently with a dated correction note.
+3. Preserve exact accepted terminology and decision IDs.
+4. Record rejected alternatives when they explain an important design choice.
+5. Distinguish a proposal from an approved decision.
+6. Record code only when it was actually discussed or supplied.
+7. Record build and test results only when observed.
+8. Link major decisions to the relevant ADR and design document.
+9. Capture the human's questions and corrections, not only the AI's answers.
+10. Keep the journal technical and readable; do not turn it into an unfiltered transcript.
+11. If a decision changes, record the reason, impact and superseded decision.
+12. At the end of each session, save a compact checkpoint so the next session can continue without reconstructing the entire history.
+
+---
+
+# Closing checkpoint — 11 November 2026
+
+At this point, the project has completed its initial requirements and system-design phase, including the admission/restriction/late-resolution extensions. 
+The data model and ownership design is complete. The core enums, identifier wrappers and ExecutionAttempt source have been written. 
+The ExecutionAttempt implementation has been reviewed against the agreed V1 transition model.
+
+The next task is the Operation data model. Before proceeding, the identifier comparison-signature issue recorded in Section 28 should be corrected and later 
+verified by compilation.
+
+**The project is not yet claimed to be buildable or tested.** The next milestones are to complete the Operation model, define interfaces and contracts, 
+establish the build, and begin executable validation.
+
+The purpose of this journal is to preserve not only what the project becomes, but how its engineering decisions were reached.
+

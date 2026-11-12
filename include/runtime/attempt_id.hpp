@@ -26,18 +26,21 @@ public:
         return value;
     }
 
+    //Copy construction is allowed
+    AttemptId(const AttemptId&) = default;
+
     //To prevent reassignment by making identifiers immutable after construction
     AttemptId& operator=(const AttemptId&) = delete;
 
     AttemptId& operator=(AttemptId&&) = delete;
 
-    //defined equality operator to compare two operation ids
-    bool operator==(const OperationId& other) const
+    //defined equality operator to compare two attempt ids
+    bool operator==(const AttemptId& other) const
     {
          return value == other.value;
     }
 
-    bool operator!=(const OperationId& other) const
+    bool operator!=(const AttemptId& other) const
     {
          return value != other.value;
     }

@@ -26,18 +26,21 @@ public:
         return value;
     }
 
+    // Copy construction is allowed
+    RestrictionId(const RestrictionId&) = default;
+
     //To prevent reassignment by making identifiers immutable after construction
     RestrictionId& operator=(const RestrictionId&) = delete;
 
     RestrictionId& operator=(RestrictionId&&) = delete;
 
-    //defined equality operator to compare two operation ids
-    bool operator==(const OperationId& other) const
+    //defined equality operator to compare two restriction ids
+    bool operator==(const RestrictionId& other) const
     {
          return value == other.value;
     }
 
-    bool operator!=(const OperationId& other) const
+    bool operator!=(const RestrictionId& other) const
     {
          return value != other.value;
     }

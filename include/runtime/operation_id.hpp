@@ -26,6 +26,9 @@ public:
         return value;
     }
 
+    // Copy construction is allowed
+    OperationId(const OperationId&) = default;
+
     //To prevent reassignment by making identifiers immutable after construction
     OperationId& operator=(const OperationId&) = delete;
 

@@ -26,18 +26,21 @@ public:
         return value;
     }
 
+    // Copy construction is allowed
+    EventId(const EventId&) = default;
+
     //To prevent reassignment by making identifiers immutable after construction
     EventId& operator=(const EventId&) = delete;
 
     EventId& operator=(EventId&&) = delete;
 
-    //defined equality operator to compare two operation ids
-    bool operator==(const OperationId& other) const
+    //defined equality operator to compare two event ids
+    bool operator==(const EventId& other) const
     {
          return value == other.value;
     }
 
-    bool operator!=(const OperationId& other) const
+    bool operator!=(const EventId& other) const
     {
          return value != other.value;
     }

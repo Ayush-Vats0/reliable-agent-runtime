@@ -1381,3 +1381,88 @@ establish the build, and begin executable validation.
 
 The purpose of this journal is to preserve not only what the project becomes, but how its engineering decisions were reached.
 
+---
+
+# Part XII — Daily Engineering Record — 2026-11-12
+
+## 38. Session objectives
+
+- Correct and verify identifier wrapper interfaces.
+- Establish the first actual CMake compilation target.
+- Resolve compilation errors involving identifier copy constructors.
+- Continue Block 2.2.4: Operation data model and ownership.
+- Finalize the status-update interaction between Runtime Controller, Operation and ExecutionAttempt.
+- Establish the access boundary between Operation and Executor.
+
+### Human → AI: questions, requirements and challenges
+
+- Corrected equality and inequality operator parameter types in identifier headers.
+- Requested review of the corrected declarations.
+- Investigated why the initial build had not compiled any source files.
+- Discussed Operation ownership of lifecycle state and ExecutionAttempt objects.
+- Challenged the possibility of giving Executor write access through a separate public interface.
+- Proposed restricting Executor access and providing narrowly scoped interfaces where necessary.
+- Confirmed that `std::vector<ExecutionAttempt>` must remain private.
+- Participated in refining the interface and responsibility boundaries.
+
+### AI → Human: analysis, explanations and alternatives
+
+- Identified that the initially empty CMakeLists.txt explained why no meaningful compilation had occurred.
+- Proposed a minimal C++17 static library target.
+- Explained why declaring move assignment operators suppresses implicit copy constructor generation.
+- Recommended explicitly defaulting copy constructors in all four identifier wrappers.
+- Distinguished Operation's ownership and invariant enforcement from Runtime Controller's authorization authority.
+- Recommended a dedicated `AttemptUpdateResult` enum rather than a Boolean return value.
+- Explained why Executor should receive an execution request object instead of an Operation reference.
+- Distinguished interface safety from architectural access control.
+
+## 39. Human decisions, corrections and clarifications
+
+The following decisions were accepted:
+
+1. Operation owns its lifecycle state and its collection of ExecutionAttempt objects.
+2. Runtime Controller remains the sole authority for lifecycle transition authorization and coordination.
+3. Runtime Controller is the only component authorized to create Operation instances.
+4. New attempts may only be created while Operation is in READY.
+5. Runtime Controller authorizes attempt creation; Operation enforces operation-level invariants.
+6. Runtime Controller validates execution results and requests corresponding attempt status updates through Operation.
+7. Operation locates the exact attempt using AttemptId.
+8. ExecutionAttempt independently enforces its permitted status transitions.
+9. Operation exposes a controlled public status-update interface.
+10. Attempt status updates return an enum distinguishing UPDATED, ATTEMPT_NOT_FOUND and INVALID_TRANSITION.
+11. The attempts collection remains private.
+12. Executor receives an execution request object, not an Operation reference.
+13. Executor reports execution results to Runtime Controller and cannot directly modify Operation or ExecutionAttempt.
+
+## 40. Joint engineering outcomes
+
+### Identifier wrappers
+
+Corrected and reviewed equality and inequality operator declarations.
+
+All four identifier wrappers now explicitly default their copy constructors.
+
+### CMake configuration
+
+Created a minimal C++17 static library target named `runtime`.
+
+The target includes:
+
+- `src/execution_attempt.cpp`
+
+The include directory is exposed through the target's public include configuration.
+
+### Compilation
+
+The first actual compilation exposed implicitly deleted copy constructors in AttemptId and OperationId.
+
+The cause was the declaration of move assignment operators, which suppressed implicit copy constructor generation.
+
+Explicitly defaulting the copy constructors resolved the problem.
+
+The user confirmed successful compilation and linking:
+
+```text
+[ 50%] Building CXX object CMakeFiles/runtime.dir/src/execution_attempt.cpp.o
+[100%] Linking CXX static library libruntime.a
+[100%] Built target runtime

@@ -40,7 +40,7 @@ public:
     ExecutionAttempt& operator=(const ExecutionAttempt&) = delete;
 
     // Move-constructible, not move-assignable
-    ExecutionAttempt(ExecutionAttempt&&) = default;
+    ExecutionAttempt(ExecutionAttempt&& other) noexcept = default; //vector reallocation to move existing attempts without throwing
     ExecutionAttempt& operator=(ExecutionAttempt&&) = delete;
 
     // Read-only accessors

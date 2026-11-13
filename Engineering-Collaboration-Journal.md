@@ -7,8 +7,6 @@
 **Language:** C++17
 **Initial platform:** Linux — Ubuntu 24.04 / WSL2
 **Journal opened:** 11 November 2026
-**Coverage:** Project inception, Block 1 (Requirements and System Design), Block 1.1 design extensions, Block 2.1 (Data Model and Ownership Design), 
-and Block 2.2 work completed through `ExecutionAttempt`.
 
 ---
 
@@ -1466,3 +1464,439 @@ The user confirmed successful compilation and linking:
 [ 50%] Building CXX object CMakeFiles/runtime.dir/src/execution_attempt.cpp.o
 [100%] Linking CXX static library libruntime.a
 [100%] Built target runtime
+
+# **Part XIII — Daily Engineering Record — 2026-11-13**
+
+## **41. Session objectives**
+
+- Continue Block 2.2.4: Operation data model and implementation.
+- Resolve the Operation creation boundary without granting RuntimeController unnecessary access to Operation internals.
+- Introduce and implement OperationFactory.
+- Review Operation, LifecycleAuthorization and OperationFactory source files.
+- Integrate the new implementation files into CMake.
+- Compile and link the integrated runtime library.
+- Establish the next engineering review checkpoint.
+
+### **Human → AI: questions, requirements and challenges**
+
+- Agreed to introduce OperationFactory as a separate class.
+- Asked whether the Operation constructor in `operation.cpp` should have an empty body.
+- Implemented OperationFactory header and source files.
+- Made the required friendship and forward-declaration changes in Operation headers.
+- Supplied the implementation files and CMake configuration for review.
+- Encountered a missing closing brace during the integrated build and requested a command to locate it.
+- Corrected the source and confirmed successful compilation and linking.
+- Requested a structured review of the work completed in Block 2.2.
+
+### **AI → Human: analysis, explanations and alternatives**
+
+- Explained why the Operation constructor's empty body is correct when all members are initialized through the member-initializer list.
+- Recommended OperationFactory as a narrower alternative to making RuntimeController a friend of Operation.
+- Explained the relationship between private constructors, friendship and `std::unique_ptr`.
+- Explained why direct construction using `new Operation(...)` is appropriate inside OperationFactory rather than using `std::make_unique`.
+- Reviewed the supplied Operation implementation against the agreed ownership and lifecycle design.
+- Identified the missing CMake source registrations.
+- Identified the missing namespace-closing brace from the compiler diagnostic.
+- Recommended numbered source inspection using `nl -ba` and `sed`.
+- Distinguished successful compilation and linking from runtime correctness and unit-test verification.
+- Identified two remaining authorization-boundary concerns involving attempt creation and status updates.
+
+## **42. Human decisions, corrections and clarifications**
+
+The following decisions were accepted or confirmed:
+
+1. Introduce OperationFactory as a separate class.
+2. Keep the Operation constructor private.
+3. Make OperationFactory a friend of Operation.
+4. Make RuntimeController a friend of OperationFactory, not of Operation.
+5. Keep the factory's `create()` method private.
+6. Return `std::unique_ptr<Operation>` from the factory.
+7. Retain the empty Operation constructor body because member initialization is already handled by the initializer list.
+8. Keep Operation non-copyable and non-movable.
+9. Preserve Operation's ownership of its ExecutionAttempt collection.
+10. Retain LifecycleAuthorization's explicit single-use `consumed` mechanism.
+11. Preserve the existing lifecycle transition allowlist from the authoritative state-machine document.
+12. Retain temporary ExecutionAttempt construction followed by move insertion into the vector.
+13. Integrate `lifecycle_authorization.cpp`, `operation.cpp` and `operation_factory.cpp` into the runtime library target.
+14. Conduct a structured review of Block 2.2 before proceeding with further implementation.
+
+## **43. Joint engineering outcomes**
+
+### **Operation constructor review**
+
+The following constructor was reviewed:
+
+```
+Operation::Operation(const OperationId& operation_id)
+    : operation_id(operation_id),
+      lifecycle_state(LifecycleState::IDLE),
+      attempts()
+{
+}
+```
+
+The constructor body is intentionally empty.
+
+The member-initializer list performs all required initialization:
+
+- `operation_id` receives the supplied OperationId.
+- `lifecycle_state` begins at IDLE.
+- `attempts` begins as an empty vector.
+
+No additional constructor-body logic is required.
+
+This established the distinction between object initialization and operational logic.
+
+### **OperationFactory implementation**
+
+The user created:
+
+- `include/runtime/operation_factory.hpp`
+- `src/operation_factory.cpp`
+
+The factory interface is:
+
+```
+class OperationFactory
+{
+private:
+    friend class RuntimeController;
+
+    static std::unique_ptr<Operation> create(
+        const OperationId& operation_id
+    );
+};
+```
+
+The implementation is:
+
+```
+std::unique_ptr<Operation> OperationFactory::create(
+    const OperationId& operation_id
+)
+{
+    return std::unique_ptr<Operation>(
+        new Operation(operation_id)
+    );
+}
+```
+
+The access arrangement was reviewed and approved.
+
+OperationFactory is the only class with friendship access to Operation's private constructor. RuntimeController can invoke the private factory method through its friendship with OperationFactory.
+
+RuntimeController does not receive unrestricted private access to Operation.
+
+### **Operation implementation review**
+
+The supplied `operation.cpp` was reviewed.
+
+The following areas were examined:
+
+1. Operation constructor and initial state.
+2. Lifecycle transition allowlist.
+3. LifecycleAuthorization consumption and validation.
+4. Operation identity verification.
+5. Stale authorization detection.
+6. Invalid lifecycle transition rejection.
+7. Read-only accessors.
+8. Detached ExecutionAttemptSnapshot lookup.
+9. Attempt creation eligibility.
+10. Duplicate AttemptId detection.
+11. Attempt-number derivation and exhaustion checking.
+12. Temporary ExecutionAttempt construction and move insertion.
+13. Controlled attempt status updates.
+
+The implementation was found logically consistent with the agreed design and authoritative lifecycle transition rules.
+
+### **Lifecycle transition authorization**
+
+The implementation of:
+
+```
+LifecycleTransitionResult Operation::tryTransitionLifecycleState(
+    LifecycleAuthorization& authorization
+);
+```
+
+was reviewed.
+
+The method:
+
+1. Rejects previously consumed authorization.
+2. Consumes the authorization before processing it.
+3. Verifies Operation identity.
+4. Verifies the expected lifecycle state.
+5. Checks the permitted transition.
+6. Applies the requested state only after successful validation.
+7. Returns the corresponding result.
+
+The explicit consumption mechanism was retained to prevent authorization reuse, including stale-token reuse following an ABA-style state change.
+
+### **Attempt creation**
+
+The implementation of:
+
+```
+AttemptCreationResult Operation::tryCreateAttempt(
+    const AttemptId& attempt_id
+);
+```
+
+was reviewed.
+
+The method checks:
+
+- Operation is READY.
+- AttemptId is not already present.
+- Attempt-number capacity has not been exhausted.
+
+It derives the next attempt number from the current collection size, constructs a temporary ExecutionAttempt and moves it into Operation-owned storage.
+
+No independent attempt counter is introduced.
+
+### **Attempt status updates**
+
+The implementation of:
+
+```
+AttemptUpdateResult Operation::tryUpdateAttemptStatus(
+    const AttemptId& attempt_id,
+    ExecutionStatus new_status
+);
+```
+
+was reviewed.
+
+It locates the exact attempt and delegates status-transition enforcement to ExecutionAttempt.
+
+The method distinguishes:
+
+- UPDATED
+- ATTEMPT_NOT_FOUND
+- INVALID_TRANSITION
+
+ExecutionAttempt remains responsible for its own local status invariants.
+
+### **Remaining authorization considerations**
+
+Two implementation-level concerns were retained for future review.
+
+**1. Attempt creation authorization**
+
+`tryCreateAttempt()` is currently public.
+
+Checking that Operation is READY establishes eligibility, not Runtime authorization. A caller holding an Operation reference can currently invoke the method without an explicit authorization token.
+
+**2. Attempt status update authorization**
+
+`tryUpdateAttemptStatus()` is also public and does not currently require an explicit Runtime authorization token.
+
+These interfaces must be revisited when designing RuntimeController's access and authorization boundaries.
+
+The architectural principle remains unchanged:
+
+- RuntimeController authorizes and coordinates.
+- Operation owns its attempts and enforces operation-level invariants.
+- ExecutionAttempt enforces its local status-transition invariants.
+
+## **44. Review, build and compilation evidence**
+
+### **Source-file review**
+
+The user supplied the following files for review:
+
+- `include/runtime/operation.hpp`
+- `include/runtime/operation_factory.hpp`
+- `src/operation_factory.cpp`
+- `src/operation.cpp`
+- `CMakeLists.txt`
+
+The OperationFactory access arrangement and the Operation implementation were reviewed.
+
+One comment in `operation.hpp` was identified for correction to describe OperationFactory as the actual constructor caller.
+
+### **CMake integration**
+
+The runtime target was updated to include:
+
+```
+add_library(runtime
+    src/execution_attempt.cpp
+    src/lifecycle_authorization.cpp
+    src/operation.cpp
+    src/operation_factory.cpp
+)
+```
+
+The existing C++17 configuration and include-directory configuration were retained.
+
+The `move_semantics_check` object-library target was also retained.
+
+### **Initial compilation error**
+
+The first integrated build reported:
+
+```
+src/operation.cpp:198:7:
+error: expected ‘}’ at end of input
+
+src/operation.cpp:6:1:
+note: to match this ‘{’
+```
+
+The compiler identified an unmatched opening brace at the `runtime` namespace declaration.
+
+The source was inspected using:
+
+```
+nl -ba src/operation.cpp | sed -n '1,220p'
+```
+
+The final lines were inspected using:
+
+```
+nl -ba src/operation.cpp | tail -n 40
+```
+
+The missing closing brace was added.
+
+### **Successful integrated build**
+
+The user subsequently ran:
+
+```
+cmake --build build
+```
+
+The final output was:
+
+```
+[ 16%] Building CXX object CMakeFiles/runtime.dir/src/operation.cpp.o
+[ 33%] Building CXX object CMakeFiles/runtime.dir/src/operation_factory.cpp.o
+[ 50%] Linking CXX static library libruntime.a
+[ 83%] Built target runtime
+[100%] Built target move_semantics_check
+```
+
+### **Verified results**
+
+| Component                     | Result             |
+| ----------------------------- | ------------------ |
+| `lifecycle_authorization.cpp` | Compiled           |
+| `operation.cpp`               | Compiled           |
+| `operation_factory.cpp`       | Compiled           |
+| Static library linking        | Successful         |
+| `libruntime.a`                | Generated          |
+| `move_semantics_check`        | Built successfully |
+
+Build artifact:
+
+```
+build/libruntime.a
+```
+
+This is the first successful integrated build containing the Operation implementation, LifecycleAuthorization implementation and OperationFactory.
+
+### **Verification limitations**
+
+The successful build establishes compilation and linking.
+
+It does not establish:
+
+- Runtime behaviour.
+- Correctness of every lifecycle path.
+- Correctness of recovery and failure handling.
+- Runtime enforcement of all authorization boundaries.
+- Unit-test coverage.
+- Full project correctness.
+
+CTest was not run because actual unit tests have not yet been implemented and registered.
+
+## **45. Technical concepts and learning**
+
+Today's work reinforced several important C++ and software architecture concepts.
+
+### **Constructor initialization**
+
+A constructor body can remain empty when the member-initializer list completely establishes the required initial state.
+
+### **Friendship and access control**
+
+Friendship provides access to private and protected members. It should therefore be granted narrowly.
+
+The OperationFactory arrangement avoids granting RuntimeController unrestricted access to Operation internals.
+
+### `std::unique_ptr`**&#x20;ownership**
+
+`std::unique_ptr<Operation>` provides exclusive ownership of the created Operation.
+
+Moving the pointer transfers ownership without moving the underlying Operation object.
+
+### **Private constructors and&#x20;**`std::make_unique`
+
+A friend class can invoke a private constructor directly.
+
+However, `std::make_unique` performs construction inside a standard-library function that does not inherit the caller's friendship.
+
+### **Compiler diagnostics**
+
+The compiler identified the unmatched opening scope. Numbered source inspection helped locate the missing closing brace.
+
+This reinforced the value of using diagnostics to trace scope errors instead of making speculative edits.
+
+### **Verification discipline**
+
+Compilation and linking are distinct from runtime testing.
+
+A successful static-library build demonstrates that the current source files compile and link together. It does not prove that the resulting system behaves correctly.
+
+## **46. Open issues and risks**
+
+The following items remain open:
+
+1. Review all four strongly typed identifier wrappers.
+2. Review ExecutionAttempt's complete move/copy and status-transition behaviour.
+3. Review Operation's ownership and exception-safety assumptions.
+4. Review LifecycleAuthorization's single-use and freshness guarantees.
+5. Review OperationFactory's access and ownership boundaries.
+6. Determine how RuntimeController authorization will be enforced for attempt creation.
+7. Determine how RuntimeController authorization will be enforced for attempt status updates.
+8. Design actual unit tests for the implemented core types.
+9. Verify runtime behaviour through tests rather than relying only on compilation.
+
+No unit-test execution or Git push was confirmed during this session.
+
+## **47. Next session checkpoint**
+
+The next session will begin with a structured engineering review of Block 2.2.
+
+The review order will be:
+
+1. Strongly typed identifiers.
+2. ExecutionAttempt.
+3. Operation.
+4. LifecycleAuthorization.
+5. OperationFactory.
+6. Exception-safety guarantees.
+7. Authorization boundaries.
+8. Unit-test design.
+
+The review should distinguish documented requirements, accepted design decisions, implementation choices and defensive safeguards.
+
+No further major component implementation should begin until the existing core has been reviewed.
+
+**End-of-session status — 13 November 2026:**
+
+- Block 2.1 — Complete.
+- Block 2.2 — Core implementation substantially complete.
+- OperationFactory — Implemented and reviewed.
+- Operation — Implemented and reviewed.
+- LifecycleAuthorization — Integrated.
+- CMake integration — Successful.
+- Static library compilation and linking — Successful.
+- Runtime tests — Pending.
+- Structured Block 2.2 review — Next task.
+
+The project has progressed from individually implemented core classes to a successfully compiling integrated runtime library. 
+The next milestone is verification of the design and implementation, not simply adding more code.

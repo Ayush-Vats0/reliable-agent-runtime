@@ -44,6 +44,9 @@ public:
     {
          return value != other.value;
     }
+
+    OperationId(OperationId&& other) noexcept = default; //vector reallocation to move existing attempts without throwing
+
 };
 
 }

@@ -1,0 +1,18 @@
+#ifndef LIFECYCLE_TRANSITION_RESULT_HPP
+#define LIFECYCLE_TRANSITION_RESULT_HPP
+
+namespace runtime
+{
+
+enum class LifecycleTransitionResult
+{
+    TRANSITIONED,
+    OPERATION_MISMATCH,
+    STALE_AUTHORIZATION,
+    INVALID_TRANSITION,
+    AUTHORIZATION_ALREADY_USED
+};
+
+}
+
+#endif

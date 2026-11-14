@@ -14,6 +14,8 @@
 #include "attempt_update_result.hpp"
 #include "lifecycle_authorization.hpp"
 #include "lifecycle_transition_result.hpp"
+#include "attempt_creation_authorization.hpp"
+#include "attempt_status_update_authorization.hpp"
 
 namespace runtime
 {
@@ -61,10 +63,10 @@ public:
     std::optional<ExecutionAttemptSnapshot> findAttempt(const AttemptId& attempt_id) const;
 
     // Controlled attempt creation
-    AttemptCreationResult tryCreateAttempt(const AttemptId& attempt_id);
+    AttemptCreationResult tryCreateAttempt(AttemptCreationAuthorization& authorization);
 
     // Controlled attempt status update
-    AttemptUpdateResult tryUpdateAttemptStatus(const AttemptId& attempt_id, ExecutionStatus new_status);
+    AttemptUpdateResult tryUpdateAttemptStatus(AttemptStatusUpdateAuthorization& authorization);
 
     LifecycleTransitionResult tryTransitionLifecycleState(LifecycleAuthorization& authorization);
 

@@ -1900,3 +1900,695 @@ No further major component implementation should begin until the existing core h
 
 The project has progressed from individually implemented core classes to a successfully compiling integrated runtime library. 
 The next milestone is verification of the design and implementation, not simply adding more code.
+
+---
+
+# Part XIV — Daily Engineering Record — 2026-11-14
+
+## 48. Session objectives
+
+- Review the four strongly typed identifier wrappers.
+- Refine LifecycleAuthorization's encapsulation and access-control boundary.
+- Finalize explicit Runtime-issued authorization for attempt creation and attempt-status updates.
+- Implement and review the new authorization classes and their corresponding Operation interfaces.
+- Resolve compilation issues introduced during the interface changes.
+- Review the integrated source files and CMake configuration.
+- Decide when systematic unit testing should take place.
+- Establish the implementation order for the remaining V1 components, with Runtime Controller implemented last.
+
+## 49. Human → AI: questions, requirements and challenges
+
+The human contributor:
+
+- Supplied the four identifier headers for review.
+- Examined the relationship between identifier immutability, copy construction, move construction and assignment.
+- Challenged the LifecycleAuthorization access arrangement and proposed removing Operation's friendship.
+- Added public read-only getters and a controlled `tryConsume()` method to LifecycleAuthorization.
+- Asked how attempt creation and attempt-status updates should be authorized without giving Operation authority to issue its own authorization.
+- Agreed to introduce separate authorization classes for these two operations.
+- Implemented the new authorization headers, source files, result enums and Operation method changes.
+- Encountered compiler errors caused by outdated method definitions and an incorrect include path.
+- Corrected the source and confirmed that the integrated CMake build succeeded.
+- Supplied the updated source files for review.
+- Raised an architectural question about whether comprehensive unit testing should occur only after the remaining components have been implemented.
+- Proposed that all components and subcomponents should be completed before implementing Runtime Controller, 
+so that Runtime Controller can integrate the completed architecture rather than being designed around incomplete components.
+
+## 50. AI → Human: analysis, explanations and alternatives
+
+### 50.1 Identifier wrapper review
+
+The four identifier wrappers were reviewed for:
+
+- Type-specific equality and inequality operators.
+- Explicit construction.
+- Empty-value rejection.
+- Private storage and read-only access.
+- Copy-construction behaviour.
+- Deleted copy and move assignment.
+- Explicitly defaulted nothrow move construction.
+- Header dependencies and consistency.
+
+No mandatory source-code corrections were identified in the supplied versions.
+
+The review also clarified that:
+
+- Copy construction creates another object representing the same identifier value; it does not generate a new identity.
+- Equality compares identifier values but does not enforce uniqueness.
+- Uniqueness must be handled by identifier generation and registration.
+- Move construction transfers the value to a new object, but the moved-from object's lifetime continues. The project's rule that it must be discarded is an application-level ownership rule.
+- The `getValue()` reference remains valid only while its owning identifier object remains alive.
+- The move constructor's value extends beyond vector reallocation: it also helps containing objects, such as ExecutionAttempt, satisfy nothrow move-construction requirements.
+
+### 50.2 LifecycleAuthorization refinement
+
+The previous access arrangement allowed Operation friendship.
+
+The revised arrangement was analysed as a narrower authorization boundary:
+
+- RuntimeController remains the sole friend and constructor authority.
+- Operation no longer receives direct access to authorization-token fields.
+- Operation consumes and inspects authorization through public methods.
+- Read-only getters expose the token's identifying and transition information.
+- `tryConsume()` provides controlled single-use consumption.
+
+This preserves the distinction between Runtime authorization and Operation validation.
+
+### 50.3 Separate authorization for attempt creation
+
+A separate `AttemptCreationAuthorization` was recommended rather than allowing Operation to create or approve its own authorization.
+
+The token carries the information needed for Operation to validate the request against its current state:
+
+- Operation identity.
+- Attempt identity.
+- Expected lifecycle state.
+- Expected attempt count.
+- Consumption status.
+
+RuntimeController is the sole issuer. Operation validates the token and enforces its own invariants.
+
+### 50.4 Separate authorization for attempt-status updates
+
+A separate `AttemptStatusUpdateAuthorization` was recommended.
+
+It carries:
+
+- Operation identity.
+- Attempt identity.
+- Expected current execution status.
+- Requested execution status.
+- Consumption status.
+
+This prevents a caller from treating the ability to request a status change as equivalent to having authority to authorize that change.
+
+The responsibilities remain distinct:
+
+- RuntimeController authorizes and coordinates.
+- Operation validates authorization against its owned records.
+- ExecutionAttempt enforces its local status-transition rules.
+
+### 50.5 Testing strategy
+
+The concern that tests written against an incomplete architecture could require substantial rework was considered valid.
+
+The distinction between three verification activities was established:
+
+1. Build verification throughout development.
+2. Focused checks during component implementation.
+3. Comprehensive unit, integration and acceptance testing after the V1 implementation and interfaces have stabilized.
+
+The recommendation was to defer the full systematic unit-test suite until the planned components have been implemented.
+
+This does not mean postponing all verification. Compilation, build checks, source review and investigation of obvious defects must continue throughout development.
+
+Unit tests and integration tests will remain separate activities. Integration testing does not make unit testing redundant because 
+isolated tests help identify the component responsible for a failure.
+
+### 50.6 Runtime Controller implementation order
+
+The proposed implementation order was examined.
+
+Runtime Controller is the central coordinator and authority, but it must not absorb the internal responsibilities or ownership of the components it coordinates.
+
+Implementing it after the other components should reduce the risk of designing its interfaces around incomplete assumptions.
+
+The implementation order was therefore revised so that Runtime Controller is implemented last among the major architectural components.
+
+## 51. Human decisions, corrections and clarifications
+
+The following decisions were accepted or confirmed.
+
+### Identifier wrappers
+
+1. Retain the four strongly typed identifier wrappers.
+2. Preserve type-specific equality and inequality comparisons.
+3. Allow copy construction.
+4. Prohibit copy assignment and move assignment.
+5. Retain explicitly defaulted nothrow move constructors.
+6. Treat moved-from identifier objects as disposable and not reusable as active identifiers.
+7. Do not confuse copying an identifier value with generating a new identity.
+
+### LifecycleAuthorization
+
+8. Remove `friend class Operation` from LifecycleAuthorization.
+9. Retain RuntimeController as its sole friend and authorization-token constructor authority.
+10. Provide public read-only getters:
+    - `getOperationId()`
+    - `getExpectedState()`
+    - `getRequestedState()`
+11. Provide `tryConsume()` for controlled single-use consumption.
+12. Update Operation to use these methods instead of direct field access.
+
+### Attempt creation authorization
+
+13. Introduce a separate `AttemptCreationAuthorization` class.
+14. RuntimeController is its sole issuer.
+15. Its constructor remains private.
+16. Copy and move construction and assignment are deleted.
+17. Its identifying and expected-state fields are immutable.
+18. Operation validates the token but does not issue it.
+19. Operation continues deriving the attempt number from its own collection.
+
+### Attempt-status update authorization
+
+20. Introduce a separate `AttemptStatusUpdateAuthorization` class.
+21. RuntimeController is its sole issuer.
+22. Its constructor remains private.
+23. Copy and move construction and assignment are deleted.
+24. Its identifying and expected-status fields are immutable.
+25. Operation validates the token and delegates the actual local status-transition check to ExecutionAttempt.
+
+### Unit-testing strategy
+
+26. Do not implement the complete systematic unit-test suite immediately after Block 2.2.
+27. Preserve the identified unit-test topics in a test-planning document.
+28. Add further test cases as new components and subcomponents are designed and implemented.
+29. Continue build verification and focused checks during development.
+30. Conduct comprehensive unit testing after the V1 components and interfaces have been implemented and reviewed.
+31. Follow unit testing with integration testing and end-to-end acceptance testing.
+
+### Component implementation order
+
+32. Complete the components and subcomponents before implementing Runtime Controller.
+33. Implement Runtime Controller last among the major architectural components.
+34. Preserve component ownership and responsibility boundaries; Runtime Controller is the coordinator, not the owner of every component's 
+   internal data and functionality.
+35. Permit revisions to earlier component interfaces when genuine architectural dependencies or requirements make them necessary.
+
+## 52. Joint engineering outcomes
+
+### 52.1 LifecycleAuthorization source update
+
+The human contributor:
+
+- Removed Operation's friendship.
+- Added public read-only getters.
+- Added `tryConsume()`.
+- Updated Operation's lifecycle-transition method to use the new interface.
+
+The user confirmed that:
+
+```bash
+cmake --build build
+````
+
+completed successfully.
+
+The user also ran:
+
+```
+git diff --check
+```
+
+and confirmed that no whitespace errors were reported.
+
+The repeated diff output observed in the terminal was identified as pager output, not evidence of duplicate source changes.
+
+### **52.2 AttemptCreationAuthorization**
+
+The following files were created:
+
+```
+include/runtime/attempt_creation_authorization.hpp
+src/attempt_creation_authorization.cpp
+```
+
+The authorization token contains:
+
+```
+const OperationId operation_id;
+const AttemptId attempt_id;
+const LifecycleState expected_state;
+const std::size_t expected_attempt_count;
+bool consumed;
+```
+
+The constructor is private and RuntimeController is the sole friend.
+
+Copy and move operations are deleted. Public getters expose the immutable fields, while `tryConsume()` controls single-use consumption.
+
+The corresponding result type is:
+
+```
+enum class AttemptCreationResult
+{
+    CREATED,
+    AUTHORIZATION_ALREADY_USED,
+    OPERATION_MISMATCH,
+    STALE_AUTHORIZATION,
+    OPERATION_NOT_READY,
+    DUPLICATE_ATTEMPT_ID,
+    ATTEMPT_NUMBER_EXHAUSTED
+};
+```
+
+Operation's interface is:
+
+```
+AttemptCreationResult tryCreateAttempt(
+    AttemptCreationAuthorization& authorization
+);
+```
+
+The agreed validation order is:
+
+1. Consume authorization.
+2. Verify Operation identity.
+3. Compare expected lifecycle state with current state.
+4. Verify that the Operation is READY.
+5. Compare expected attempt count with actual count.
+6. Check for duplicate AttemptId.
+7. Check attempt-number capacity.
+8. Construct and store the new attempt.
+
+The attempt number is derived internally by Operation.
+
+### **52.3 AttemptStatusUpdateAuthorization**
+
+The following files were created:
+
+```
+include/runtime/attempt_status_update_authorization.hpp
+src/attempt_status_update_authorization.cpp
+```
+
+The authorization token contains:
+
+```
+const OperationId operation_id;
+const AttemptId attempt_id;
+const ExecutionStatus expected_status;
+const ExecutionStatus requested_status;
+bool consumed;
+```
+
+The constructor is private and RuntimeController is the sole friend.
+
+Copy and move operations are deleted. Public getters expose the immutable fields, while `tryConsume()` controls single-use consumption.
+
+The corresponding result type is:
+
+```
+enum class AttemptUpdateResult
+{
+    UPDATED,
+    AUTHORIZATION_ALREADY_USED,
+    OPERATION_MISMATCH,
+    ATTEMPT_NOT_FOUND,
+    STALE_AUTHORIZATION,
+    INVALID_TRANSITION
+};
+```
+
+Operation's interface is:
+
+```
+AttemptUpdateResult tryUpdateAttemptStatus(
+    AttemptStatusUpdateAuthorization& authorization
+);
+```
+
+The agreed validation order is:
+
+1. Consume authorization.
+2. Verify Operation identity.
+3. Locate the requested AttemptId.
+4. Compare actual status with expected status.
+5. Delegate to ExecutionAttempt's local transition rules.
+6. Return the appropriate result.
+
+ExecutionAttempt remains responsible for enforcing its own transition table.
+
+### **52.4 Updated Operation interfaces**
+
+The old interfaces accepting an AttemptId and/or ExecutionStatus directly were replaced by interfaces requiring the corresponding authorization objects.
+
+This removes the previous situation in which a caller holding an Operation reference could request attempt creation or status updates 
+without presenting explicit Runtime-issued authorization.
+
+The separation is now:
+
+```
+RuntimeController
+       |
+       | issues authorization
+       v
+Authorization token
+       |
+       | presented for validation
+       v
+Operation
+       |
+       | validates operation-level invariants
+       v
+ExecutionAttempt
+       |
+       | enforces local status transition
+       v
+Updated attempt status
+```
+
+RuntimeController remains unimplemented at this stage. Its eventual issuance methods will be developed when the Runtime Controller component is implemented.
+
+### **52.5 Compilation issues and corrections**
+
+Two implementation issues arose during integration.
+
+**Issue 1 — Method declaration/definition mismatch**
+
+The header declarations had been updated to accept authorization objects, but the corresponding `operation.cpp` definitions still used the older parameters.
+
+The definitions were updated to match the new declarations.
+
+**Issue 2 — Include path**
+
+An include in `operation.cpp` used:
+
+```
+#include "attempt_creation_authorization.hpp"
+```
+
+The project uses the `runtime/` include convention. The path was corrected accordingly.
+
+The direct authorization-header includes in `operation.cpp` are redundant because `operation.hpp` already includes them, but they are harmless.
+
+### **52.6 Source review**
+
+The user supplied the updated source files for review:
+
+```
+include/runtime/attempt_creation_authorization.hpp
+src/attempt_creation_authorization.cpp
+
+include/runtime/attempt_status_update_authorization.hpp
+src/attempt_status_update_authorization.cpp
+
+include/runtime/operation.hpp
+src/operation.cpp
+
+include/runtime/attempt_creation_result.hpp
+include/runtime/attempt_update_result.hpp
+
+CMakeLists.txt
+```
+
+The review covered:
+
+- Constructor access control.
+- RuntimeController friendship.
+- Deleted copy/move operations.
+- Immutable token fields.
+- Public getters and controlled consumption.
+- Authorization validation order.
+- Operation identity checks.
+- Stale-state and stale-count detection.
+- Duplicate attempt detection.
+- Attempt-number exhaustion.
+- Attempt construction and vector insertion.
+- Delegation to ExecutionAttempt.
+- Result-enum consistency.
+- CMake source registration.
+- Exception-safety considerations.
+
+No mandatory source-code corrections were identified in the supplied versions.
+
+A minor documentation improvement was noted: validation-sequence comments in the result headers could be moved above the include guard's closing `#endif`. 
+This is a style recommendation, not a correctness defect.
+
+The public `tryConsume()` method permits a token holder to invalidate a token, but does not allow that holder to forge a new authorization. 
+This remains an accepted limitation of the current in-process access-control design.
+
+### **52.7 Build evidence**
+
+The user confirmed that the following command succeeded after the corrections:
+
+```
+cmake --build build
+```
+
+This establishes that the updated source files compiled and linked into the current runtime library.
+
+It does not establish runtime correctness or successful unit-test execution.
+
+The source review and build verification support the following status:
+
+- AttemptCreationAuthorization — implemented and reviewed.
+- AttemptStatusUpdateAuthorization — implemented and reviewed.
+- Updated Operation interfaces — implemented and reviewed.
+- Result enums — implemented and reviewed.
+- CMake integration — build verified.
+- RuntimeController authorization issuance — pending implementation.
+- Runtime behaviour — not yet verified through tests.
+
+## **53. Revised testing and verification strategy**
+
+### **53.1 Reason for postponing the complete unit-test suite**
+
+The human contributor identified that the current Operation and authorization interfaces may need to evolve as the remaining components are implemented.
+
+For example:
+
+- Restriction Registry may introduce additional coordination requirements.
+- Event Logger may affect how components report state changes.
+- Admission Control may introduce further admission-related contracts.
+- Recovery Policy may require additional operation and attempt information.
+- Runtime Controller will eventually integrate these responsibilities.
+
+Writing a comprehensive test suite against an architecture whose interfaces are still evolving could create avoidable rework.
+
+This reasoning was accepted.
+
+### **53.2 Verification activities retained during development**
+
+The following activities will continue throughout implementation:
+
+- CMake build verification after meaningful changes.
+- Compiler-warning and diagnostic investigation.
+- Source-code review.
+- `git diff --check`.
+- Focused checks where useful.
+- Compile-time checks for language-level properties where appropriate.
+
+The project will not postpone defect discovery until the end.
+
+### **53.3 Comprehensive verification after implementation**
+
+Once the V1 components and their interfaces have been implemented and reviewed, the planned verification sequence is:
+
+1. Architectural consistency review.
+2. Systematic unit testing of individual components.
+3. Integration testing of component interactions.
+4. End-to-end acceptance testing against requirements and acceptance criteria.
+
+The existing test topics will be retained in a separate test-planning document and expanded as implementation progresses.
+
+The test plan should identify:
+
+- Component and functionality.
+- Expected behaviour.
+- Related functional requirement and acceptance criterion.
+- Boundary and invalid-input cases.
+- Failure and exception scenarios.
+- Cross-component dependencies.
+- Test category: unit, integration or acceptance.
+
+## **54. Revised V1 component implementation order**
+
+The following implementation order was discussed and accepted.
+
+| Order | Component                       | Planned responsibility                                                                                                      |
+| ----- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 1     | Restriction Registry            | Restriction records, lifecycle, expiry, assessment and validation                                                           |
+| 2     | Event Logger                    | Event structures, event domains, append-only recording and access rules                                                     |
+| 3     | Admission Control               | Admission requests, policy evaluation and decision results                                                                  |
+| 4     | Recovery Policy                 | Recovery decisions, retry eligibility, reconciliation requirements and limits                                               |
+| 5     | Operation Registry              | Operation registration, identity management, lookup and registry invariants                                                 |
+| 6     | Remaining supporting components | Outstanding factories, data structures, request objects, result types, authorization tokens and other supporting mechanisms |
+| 7     | Runtime Controller              | Central orchestration, authorization and coordination of the completed components                                           |
+
+### **54.1 Why Runtime Controller is implemented last**
+
+Runtime Controller is the central coordinator and sole system-level authority for the relevant authorization and lifecycle decisions.
+
+However, it should not be implemented around incomplete assumptions about components whose interfaces and responsibilities have not yet been finalized.
+
+Implementing the other components first allows their data models, interfaces, validation rules and local invariants to become clearer 
+before Runtime Controller integrates them.
+
+### **54.2 Important architectural qualification**
+
+Runtime Controller is the central coordinator, not the owner of every component's internal responsibilities.
+
+The following boundaries must remain intact:
+
+- Restriction Registry owns and validates restriction records.
+- Event Logger owns historical event records and append-only recording.
+- Admission Control evaluates admission policy.
+- Recovery Policy evaluates recovery conditions and recommendations.
+- Operation Registry manages operation registration and lookup.
+- Operation owns its attempts and enforces operation-level invariants.
+- ExecutionAttempt enforces its local status-transition invariants.
+- Runtime Controller coordinates and authorizes system-level actions.
+
+The implementation order does not imply that the components are entirely independent. Shared contracts and interfaces 
+may need to be established before implementation, and earlier components may be revised when genuine architectural dependencies are discovered.
+
+## **55. Technical concepts and learning**
+
+Today's discussions reinforced the following concepts.
+
+### **Authorization versus validation**
+
+The authority to issue an authorization is different from the responsibility to validate it.
+
+RuntimeController issues authorization. Operation checks whether that authorization is applicable to its current identity, state and records.
+
+### **Single-use authorization**
+
+A token is consumed when submitted, including when validation subsequently rejects it.
+
+This prevents the same authorization from being reused after the state against which it was issued has changed.
+
+### **Immutable token data**
+
+Using const fields prevents replacement of authorization data after construction. 
+The mutable consumption flag is a separate concern because it tracks whether the token has already been used.
+
+### **Local invariants versus system authority**
+
+Operation enforces operation-level rules. ExecutionAttempt enforces attempt-level rules. Neither thereby becomes the system-wide authorization authority.
+
+### **Unit testing versus integration testing**
+
+Unit tests establish component behaviour in isolation. Integration tests establish whether components cooperate correctly. 
+End-to-end acceptance tests establish whether the complete system satisfies its requirements.
+
+These are complementary verification activities.
+
+### **Architecture-first implementation sequencing**
+
+A central coordinator can be easier to implement after its collaborators have stable interfaces and responsibilities. 
+This reduces premature coupling and the need to repeatedly redesign orchestration around incomplete components.
+
+## **56. Review, build and test evidence**
+
+| Artefact / activity                       | Status at end of session           |
+| ----------------------------------------- | ---------------------------------- |
+| Four identifier wrappers                  | Reviewed; no mandatory corrections |
+| LifecycleAuthorization refinement         | Implemented and build verified     |
+| AttemptCreationAuthorization              | Implemented and reviewed           |
+| AttemptStatusUpdateAuthorization          | Implemented and reviewed           |
+| Updated Operation interfaces              | Implemented and reviewed           |
+| Attempt creation validation sequence      | Agreed, implemented and reviewed   |
+| Attempt status-update validation sequence | Agreed, implemented and reviewed   |
+| Result enums                              | Implemented and reviewed           |
+| CMake source registration                 | Updated                            |
+| CMake build                               | Successful                         |
+| `git diff --check`                        | No whitespace errors reported      |
+| RuntimeController                         | Not yet implemented                |
+| Comprehensive unit tests                  | Deferred                           |
+| Integration tests                         | Pending                            |
+| End-to-end acceptance tests               | Pending                            |
+| Git commit/push for today's changes       | Not confirmed                      |
+
+The successful build establishes compilation and linking of the current implementation. It does not establish runtime behaviour or complete project correctness.
+
+## **57. Open issues and risks**
+
+1. RuntimeController's authorization-issuance interfaces remain to be designed and implemented.
+2. The test-planning document must be created or updated with the current component test topics.
+3. A suitable test-access strategy must preserve the RuntimeController sole-issuer invariant when runtime tests are eventually implemented.
+4. Restriction Registry interfaces must remain consistent with the accepted ownership and authorization model.
+5. Event Logger implementation must preserve append-only history and component-oriented write authority.
+6. Admission Control must not duplicate restriction assessment or override Runtime authority.
+7. Recovery Policy must preserve reconciliation-before-retry and bounded recovery.
+8. Operation Registry must preserve operation identity and registration invariants.
+9. Runtime Controller must integrate the components without absorbing their internal responsibilities.
+10. The complete V1 implementation will require systematic unit, integration and acceptance testing.
+
+## **58. Next session checkpoint**
+
+The immediate next major implementation task is:
+
+**Restriction Registry**
+
+The next session should begin by revisiting its accepted design and ownership rules, then defining the component's data structures, 
+interfaces, validation responsibilities, lifecycle behaviour and interaction contracts before writing its implementation.
+
+The following decisions must remain in force:
+
+- RuntimeController is the sole authority for restriction activation and release.
+- Restriction Registry owns and validates its records.
+- Restrictions have independent identities and lifecycles.
+- An ACTIVE restriction transitions to exactly one of RELEASED or EXPIRED.
+- A blocking restriction causes Runtime to return HOLD without invoking Admission Control.
+- Cooldown expiry makes a request eligible for admission evaluation; it does not authorize execution.
+- V1 does not introduce continuous monitoring or asynchronous restriction activation.
+
+The implementation order is now:
+
+```
+Restriction Registry
+        ↓
+Event Logger
+        ↓
+Admission Control
+        ↓
+Recovery Policy
+        ↓
+Operation Registry
+        ↓
+Remaining supporting components
+        ↓
+Runtime Controller
+        ↓
+Architectural consistency review
+        ↓
+Unit testing
+        ↓
+Integration testing
+        ↓
+End-to-end acceptance testing
+```
+
+**End-of-session status — 14 November 2026:**
+
+- Block 1 — Requirements and System Design: Complete.
+- Block 2.1 — Data Model and Ownership Design: Complete.
+- Block 2.2 — Core Types and Data Model: Implementation substantially complete.
+- Identifier wrappers — Reviewed.
+- LifecycleAuthorization — Refined and build verified.
+- AttemptCreationAuthorization — Implemented, reviewed and build verified.
+- AttemptStatusUpdateAuthorization — Implemented, reviewed and build verified.
+- Operation authorization interfaces — Updated and reviewed.
+- CMake build — Successful.
+- Comprehensive unit testing — Deferred until V1 component implementation is complete.
+- Revised component implementation order — Agreed.
+- Runtime Controller — Scheduled last among the major components.
+- Next implementation task — Restriction Registry.
+
+The project has now established explicit Runtime-issued authorization boundaries for lifecycle transitions, attempt creation and attempt-status updates.
+
+Today's architectural planning also established a deliberate implementation strategy: complete the supporting components first, 
+integrate them through Runtime Controller last, and then verify the stabilized V1 system systematically.

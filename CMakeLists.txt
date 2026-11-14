@@ -11,6 +11,8 @@ add_library(runtime
     src/lifecycle_authorization.cpp
     src/operation.cpp
     src/operation_factory.cpp
+    src/attempt_creation_authorization.cpp
+    src/attempt_status_update_authorization.cpp
 )
 
 target_include_directories(runtime

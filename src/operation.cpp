@@ -1,4 +1,6 @@
 #include "runtime/operation.hpp"  //operation.hpp declares the class whose member functions are implemented here
+#include "runtime/attempt_creation_authorization.hpp"
+#include "runtime/attempt_status_update_authorization.hpp"
 #include <limits>
 #include <utility>
 
@@ -59,38 +61,36 @@ namespace runtime
     LifecycleTransitionResult Operation::tryTransitionLifecycleState(LifecycleAuthorization& authorization)
     {
 
-       // Step 1: Reject previously consumed authorization.
-       if (authorization.consumed)
-       {
-          return LifecycleTransitionResult::AUTHORIZATION_ALREADY_USED;
-       }
+    // Step 1: Consume authorization.
+    // Every submitted token is consumed, even if validation fails.
+    if (!authorization.tryConsume())
+    {
+        return LifecycleTransitionResult::AUTHORIZATION_ALREADY_USED;
+    }
 
-       // Step 2: Consume authorization before processing it.
-       authorization.consumed = true;
+    // Step 2: Verify Operation identity.
+    if (authorization.getOperationId() != operation_id)
+    {
+        return LifecycleTransitionResult::OPERATION_MISMATCH;
+    }
 
-       // Step 3: Verify Operation identity.
-       if (authorization.operation_id != operation_id)
-       {
-           return LifecycleTransitionResult::OPERATION_MISMATCH;
-       }
+    // Step 3: Verify authorization freshness.
+    if (authorization.getExpectedState() != lifecycle_state)
+    {
+        return LifecycleTransitionResult::STALE_AUTHORIZATION;
+    }
 
-       // Step 4: Verify authorization freshness.
-       if (authorization.expected_state != lifecycle_state)
-       {
-           return LifecycleTransitionResult::STALE_AUTHORIZATION;
-       }
+    // Step 4: Validate the requested transition.
+    if (!isLifecycleTransitionPermitted(lifecycle_state, authorization.getRequestedState()))
+    {
+        return LifecycleTransitionResult::INVALID_TRANSITION;
+    }
 
-       // Step 5: Validate the requested transition.
-       if (!isLifecycleTransitionPermitted(lifecycle_state, authorization.requested_state))
-       {
-           return LifecycleTransitionResult::INVALID_TRANSITION;
-       }
+    // Step 5: Apply the authorized transition.
+    lifecycle_state = authorization.getRequestedState();
 
-       // Step 6: Apply the authorized transition.
-       lifecycle_state = authorization.requested_state;
-
-       // Step 7: Report success.
-       return LifecycleTransitionResult::TRANSITIONED;
+    // Step 6: Report success.
+    return LifecycleTransitionResult::TRANSITIONED;
     }
 
 
@@ -137,64 +137,108 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
            return std::nullopt;
      }
 
-     AttemptCreationResult Operation::tryCreateAttempt(const AttemptId& attempt_id)
+     AttemptCreationResult Operation::tryCreateAttempt(AttemptCreationAuthorization& authorization)
      {
-           // Step 1: Check lifecycle eligibility.
-           if (lifecycle_state != LifecycleState::READY)
-           {
-              return AttemptCreationResult::OPERATION_NOT_READY;
-           }
+          // Step 1: Consume authorization.
+          if (!authorization.tryConsume())
+          {
+             return AttemptCreationResult::AUTHORIZATION_ALREADY_USED;
+          }
 
-           // Step 2: Reject duplicate AttemptId within this Operation.
-           for (const ExecutionAttempt& attempt : attempts)
-           {
-               if (attempt.getAttemptId() == attempt_id)
-               {
-                  return AttemptCreationResult::DUPLICATE_ATTEMPT_ID;
-               }
-           }
+          // Step 2: Verify Operation identity.
+          if (authorization.getOperationId() != operation_id)
+          {
+             return AttemptCreationResult::OPERATION_MISMATCH;
+          }
 
-          // Step 3: Check whether another attempt number is available.
+          // Step 3: Verify expected lifecycle state.
+          if (authorization.getExpectedState() != lifecycle_state)
+          {
+             return AttemptCreationResult::STALE_AUTHORIZATION;
+          }
+
+          // Step 4: Verify lifecycle eligibility.
+          if (lifecycle_state != LifecycleState::READY)
+          {
+             return AttemptCreationResult::OPERATION_NOT_READY;
+          }
+
+          // Step 5: Verify expected attempt count.
+          if (authorization.getExpectedAttemptCount() != attempts.size())
+          {
+             return AttemptCreationResult::STALE_AUTHORIZATION;
+          }
+
+          // Step 6: Reject duplicate AttemptId.
+          const AttemptId& attempt_id = authorization.getAttemptId();
+
+          for (const ExecutionAttempt& attempt : attempts)
+          {
+              if (attempt.getAttemptId() == attempt_id)
+              {
+                 return AttemptCreationResult::DUPLICATE_ATTEMPT_ID;
+              }
+          }
+
+          // Step 7: Check attempt-number capacity.
           constexpr std::uint32_t max_attempt_number = std::numeric_limits<std::uint32_t>::max();
 
           if (attempts.size() >= static_cast<std::size_t>(max_attempt_number))
           {
-                return AttemptCreationResult::ATTEMPT_NUMBER_EXHAUSTED;
+             return AttemptCreationResult::ATTEMPT_NUMBER_EXHAUSTED;
           }
 
-         // Step 4: Derive the next attempt number.
+         // Step 8: Derive the next attempt number.
          const std::uint32_t next_attempt_number = static_cast<std::uint32_t>(attempts.size()) + 1U;
 
-         // Step 5: Construct a temporary candidate.
+         // Step 9: Construct a temporary candidate.
          ExecutionAttempt candidate(attempt_id, operation_id, next_attempt_number);
 
-         // Step 6: Move the candidate into Operation-owned storage.
+         // Step 10: Move the candidate into Operation-owned storage.
          attempts.push_back(std::move(candidate));
 
-         // Step 7: Report success only after insertion succeeds.
          return AttemptCreationResult::CREATED;
      }
 
-     AttemptUpdateResult Operation::tryUpdateAttemptStatus(const AttemptId& attempt_id, ExecutionStatus new_status)
+     AttemptUpdateResult Operation::tryUpdateAttemptStatus(AttemptStatusUpdateAuthorization& authorization)
      {
-        // Step 1: Locate the requested attempt.
-        for (ExecutionAttempt& attempt : attempts)
-        {
-            if (attempt.getAttemptId() == attempt_id)
-            {
-               // Step 2: Request the status update.
-               if (attempt.tryUpdateStatus(new_status))
-               {
-                   return AttemptUpdateResult::UPDATED;
-               }
+          // Step 1: Consume authorization.
+          if (!authorization.tryConsume())
+          {
+             return AttemptUpdateResult::AUTHORIZATION_ALREADY_USED;
+          }
 
-               // Step 3: The attempt exists, but the transition is invalid.
-               return AttemptUpdateResult::INVALID_TRANSITION;
-            }
-        }
+          // Step 2: Verify Operation identity.
+          if (authorization.getOperationId() != operation_id)
+          {
+             return AttemptUpdateResult::OPERATION_MISMATCH;
+          }
 
-        // Step 4: No matching attempt exists.
-        return AttemptUpdateResult::ATTEMPT_NOT_FOUND;
-     }
+          // Step 3: Locate the specified attempt.
+          const AttemptId& attempt_id = authorization.getAttemptId();
+
+          for (ExecutionAttempt& attempt : attempts)
+          {
+              if (attempt.getAttemptId() == attempt_id)
+              {
+                 // Step 4: Verify expected status.
+                 if (attempt.getStatus() != authorization.getExpectedStatus())
+                 {
+                     return AttemptUpdateResult::STALE_AUTHORIZATION;
+                 }
+
+                 // Step 5: Enforce the attempt's local transition rules.
+                 if (attempt.tryUpdateStatus(authorization.getRequestedStatus()))
+                 {
+                     return AttemptUpdateResult::UPDATED;
+                 }
+
+                 return AttemptUpdateResult::INVALID_TRANSITION;
+              }
+           }
+
+          // Step 6: No matching attempt exists.
+          return AttemptUpdateResult::ATTEMPT_NOT_FOUND;
+      }
 
 }

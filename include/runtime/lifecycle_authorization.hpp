@@ -8,7 +8,6 @@ namespace runtime
 {
 
 class RuntimeController;
-class Operation;
 
 class LifecycleAuthorization
 {
@@ -22,9 +21,7 @@ private:
     // Only RuntimeController can create authorization tokens.
     LifecycleAuthorization(const OperationId& operation_id, LifecycleState expected_state, LifecycleState requested_state);
 
-    // Controlled access to authorization data.
     friend class RuntimeController;
-    friend class Operation;
 
     // Prevents authorization reuse.
     bool consumed;
@@ -37,6 +34,14 @@ public:
 
     LifecycleAuthorization(LifecycleAuthorization&&) = delete;
     LifecycleAuthorization& operator=(LifecycleAuthorization&&) = delete;
+
+    // Read-only authorization data.
+    const OperationId& getOperationId() const;
+    LifecycleState getExpectedState() const;
+    LifecycleState getRequestedState() const;
+
+    // Consumes the token exactly once.
+    bool tryConsume();
 
 };
 

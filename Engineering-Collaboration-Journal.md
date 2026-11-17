@@ -2592,3 +2592,678 @@ The project has now established explicit Runtime-issued authorization boundaries
 
 Today's architectural planning also established a deliberate implementation strategy: complete the supporting components first, 
 integrate them through Runtime Controller last, and then verify the stabilized V1 system systematically.
+
+---
+
+# Part XV — Daily Engineering Record — 2026-11-17
+
+## 59. Session objectives
+
+- Complete the remaining Restriction Registry design decisions, RR-18 through RR-25.
+- Resolve the clock abstraction, ownership and expiration-processing contracts.
+- Finalize restriction expiration versioning, event recording and consolidated assessment behaviour.
+- Define the V1 blocking policies for all documented restriction types.
+- Establish exception-safety and failure guarantees for Registry modifications.
+- Define the Registry's dependency on Event Logger without coupling it to Event Logger internals.
+- Discuss a deterministic Event Append Cooldown Controller for handling append failures.
+- Revisit the implementation sequence for the remaining components.
+- Formally freeze the 25 Restriction Registry design decisions and prepare to move into implementation.
+
+## 60. Human → AI: questions, requirements and challenges
+
+The human contributor:
+
+- Agreed to continue the remaining Restriction Registry design decisions after RR-17.
+- Examined whether the clock implementation should be owned by Runtime Controller or by the component that consumes it.
+- Agreed that the Registry should receive a non-owning clock reference and that the clock implementation must outlive the Registry.
+- Discussed when cooldown expiration should occur and how the Registry should process expired restrictions during assessment.
+- Examined the versioning and idempotency requirements for expiration.
+- Required successful expiration to be recorded in Event Logger before the Registry commits the corresponding state transition.
+- Agreed to retain the documented `RestrictionInfo` and `RestrictionAssessment` structures.
+- Confirmed that all four documented restriction categories should block progression to Admission Control while active in V1.
+- Agreed that `OTHER_POLICY` should remain a generic blocking category for V1, with more detailed policy classification deferred to V2.
+- Discussed the consequences of Event Logger append failures and the need to preserve a record of the failure before retrying the original append.
+- Proposed a dedicated subcomponent that temporarily prevents ordinary input from reaching Event Logger after an append failure.
+- Clarified that the proposed cooldown should be deterministic and independent of actual Event Logger health assessment.
+- Explicitly rejected introducing a dedicated Event Logger health assessor in V1.
+- Suggested that the Registry–Event Logger interface could be designed around the proposed append-control subcomponent.
+- Pointed out that the implementation sequence should be reconsidered because Event Logger is a central dependency for the other components.
+- Suggested that Recovery Policy could be implemented after Operation Registry, while agreeing that the exact sequence could be revisited 
+  when the relevant dependencies are examined.
+- Asked how many design decisions remained and recalled that only eight decisions were originally expected after RR-17.
+- Agreed that all remaining design decisions should be completed before starting implementation.
+- Confirmed that implementation may expose additional edge cases that can be investigated during the implementation phase rather 
+  than extending the design phase indefinitely.
+
+## 61. AI → Human: analysis, explanations and alternatives
+
+### 61.1 RR-18 — Clock abstraction and ownership
+
+A clock abstraction was recommended instead of allowing Restriction Registry to read the system clock directly.
+
+The proposed interface is:
+
+```cpp
+class IClock {
+public:
+    virtual ~IClock() = default;
+    virtual TimePoint now() const = 0;
+};
+```
+
+The established `TimePoint` alias remains:
+
+```cpp
+using TimePoint =
+    std::chrono::steady_clock::time_point;
+```
+
+The ownership discussion distinguished the ownership of a utility from the authority of the component that consumes it.
+
+The recommendation was that the Registry should receive a non-owning `IClock&`, while the component responsible for the clock implementation 
+manages its lifetime. Since Restriction Registry is currently the only consumer in V1, the Registry itself manages the implementation lifetime.
+
+The clock must outlive the Registry. A fake clock can be injected during tests to control time deterministically.
+
+### 61.2 RR-19 — Autonomous cooldown expiration mechanics
+
+Expiration should be processed internally during:
+
+```cpp
+RestrictionAssessment assessRestrictions();
+```
+
+The Registry captures the clock once per assessment and uses that same timestamp for all expiration comparisons.
+
+The expiration condition is:
+
+```text
+now >= expires_at
+```
+
+All eligible expired active restrictions must be processed before the assessment is constructed.
+
+The established type-specific policies remain:
+
+- `UNRESOLVED_OPERATION`: no time-based expiration in V1.
+- `EXECUTOR_HEALTH`: no automatic time-based expiration in V1.
+- `COOLDOWN`: deterministic time-based expiration.
+- `OTHER_POLICY`: expiration only where a deterministic expiration boundary exists; otherwise evidence-dependent release.
+
+A separate externally callable expiration method was not introduced.
+
+### 61.3 RR-20 — Expiration versioning and idempotency
+
+A successful expiration is a state modification.
+
+Therefore:
+
+- Expiration changes status from `ACTIVE` to `EXPIRED`.
+- The version increments exactly once.
+- Status transition and version increment form one atomic logical modification.
+- Only active records are eligible.
+- Repeated assessments must not modify already expired records.
+- Version exhaustion prevents expiration without overflow or partial mutation.
+
+The Registry must leave the record unchanged if the version cannot be incremented.
+
+### 61.4 RR-21 — Expiration event recording
+
+The Registry is responsible for creating and requesting the append of its expiration event.
+
+The event belongs to the `RestrictionRegistryEvents` logical domain.
+
+The required event information includes:
+
+- Event ID.
+- Timestamp.
+- Event type: `RESTRICTION_EXPIRED`.
+- Source component: `RESTRICTION_REGISTRY`.
+- Restriction ID and type.
+- Previous status: `ACTIVE`.
+- New status: `EXPIRED`.
+- Previous and new version.
+- Original `expires_at`.
+
+The event timestamp uses the timestamp captured during the assessment.
+
+The append must succeed before the Registry commits the corresponding record transition. The subsequent record mutation must be non-throwing.
+
+If append fails:
+
+- The record remains unchanged.
+- No successful expiration transition is reported.
+- No duplicate expiration event may be generated by a later assessment after an already successful transition.
+
+This is an in-memory exception-consistency guarantee, not a claim of crash-consistent transaction processing or durable persistence.
+
+### 61.5 RR-22 — Consolidated assessment contract
+
+The existing documented structures were retained:
+
+```cpp
+struct RestrictionInfo {
+    RestrictionId restriction_id;
+    RestrictionType type;
+    bool blocks_execution;
+    std::string blocking_reason;
+};
+
+struct RestrictionAssessment {
+    bool eligible;
+    std::vector<RestrictionInfo> active_restrictions;
+    std::optional<TimePoint> next_reassessment_at;
+};
+```
+
+The assessment contract was clarified:
+
+1. Return every restriction that remains `ACTIVE` after expiration processing.
+2. A blocking restriction must have a meaningful `blocking_reason`.
+3. A non-blocking restriction has an empty blocking reason.
+4. `eligible=false` if at least one active restriction blocks progression.
+5. Otherwise, `eligible=true`.
+6. `eligible=true` means the request may proceed to Admission Control; it does not authorize execution.
+7. `next_reassessment_at` is the earliest known future deterministic reassessment boundary, or `nullopt` if none exists.
+8. The V1 method takes no request-context parameter.
+
+The three Registry operations remain distinct:
+
+| Operation | Responsibility | Mutates Registry state? |
+|---|---|---|
+| `getRestriction()` | Retrieve one record snapshot | No |
+| `queryRestrictions()` | Retrieve records matching criteria | No |
+| `assessRestrictions()` | Process expiration and assess active restrictions | Yes, when expiration succeeds |
+
+### 61.6 RR-23 — Restriction blocking policies
+
+All four documented restriction categories were examined.
+
+The V1 policy was accepted as:
+
+| Restriction type | Blocks progression to Admission Control while ACTIVE? |
+|---|---|
+| `UNRESOLVED_OPERATION` | Yes |
+| `EXECUTOR_HEALTH` | Yes |
+| `COOLDOWN` | Yes |
+| `OTHER_POLICY` | Yes |
+
+Every active restriction receives a deterministic and meaningful blocking reason.
+
+When at least one blocking restriction exists, Runtime Controller returns `HOLD` and skips Admission Control.
+
+The `OTHER_POLICY` category remains intentionally generic in V1. Its activation reason explains the restriction. 
+A separate policy engine or detailed policy-specific configuration is deferred to V2.
+
+The assessment structure still supports non-blocking restrictions, but no non-blocking V1 restriction policy was introduced.
+
+### 61.7 RR-24 — Exceptions and failure guarantees
+
+The distinction between ordinary operational outcomes and exceptional failures was established.
+
+Expected validation outcomes should use structured result enums. Unexpected operational failures may be reported through exceptions.
+
+The accepted guarantees include:
+
+- Failed registration leaves no partially registered record.
+- Failed release leaves the target record unchanged.
+- Failed expiration leaves the target record unchanged.
+- Event append is all-or-nothing.
+- Registry record mutation occurs only after successful event append.
+- All potentially throwing preparation for a state mutation happens before append.
+- Post-append record mutation must be non-throwing.
+- Allocation failure must not leave partial Registry or event records.
+- Each successful individual transition is committed independently.
+- Multi-record assessment is not an all-or-nothing transaction.
+- Authorization tokens remain consumed after rejection or exception.
+
+An important assessment edge case was discussed: if some restrictions expire successfully and a later restriction encounters an error, 
+the earlier successful transitions and their events remain committed. They are not rolled back merely because the overall assessment subsequently fails.
+
+The human contributor accepted these recommendations.
+
+### 61.8 RR-25 — Event append dependency contract
+
+The Registry should not depend directly on Event Logger's internal storage or concrete implementation.
+
+A narrow abstract append contract was recommended, with the Registry receiving a non-owning reference to the provider.
+
+The provider must outlive the Registry.
+
+The recommended failure-reporting approach combines:
+
+- Structured results for expected append outcomes.
+- Exceptions for unexpected failures.
+
+This avoids using exceptions for normal operational conditions such as an append being held during cooldown.
+
+The interface must preserve the all-or-nothing append guarantee accepted in RR-24.
+
+### 61.9 Event Append Cooldown Controller
+
+The human contributor proposed a dedicated subcomponent responsible for temporarily stopping ordinary input from reaching Event Logger after an append failure.
+
+The design analysis identified a useful distinction:
+
+**A deterministic cooldown controls append admission. It does not establish that Event Logger has recovered.**
+
+The proposed subcomponent should:
+
+- Admit ordinary append requests when no cooldown is active.
+- Hold ordinary requests while cooldown is active.
+- Activate a deterministic cooldown after an append failure.
+- Use an injected clock to determine when the cooldown expires.
+- Permit another append attempt after the deadline.
+- Avoid monitoring Event Logger health or performing automatic repair.
+- Use a configurable cooldown duration.
+
+A further issue was identified: the failure-recording mechanism must not be blocked by the same cooldown that prevents ordinary append requests. 
+Otherwise, Event Logger could be unable to record the failure that caused the cooldown.
+
+This interaction was deliberately left for Event Logger design.
+
+### 61.10 Implementation sequencing
+
+The implementation sequence was discussed again.
+
+The main architectural principle was retained: Runtime Controller should be implemented last among the major components because it integrates 
+the responsibilities and interfaces of the other components.
+
+The human contributor proposed that Recovery Policy might be placed after Operation Registry. 
+The exact order was left open for later dependency analysis rather than prematurely freezing it.
+
+Event Logger was moved immediately after Restriction Registry in the proposed sequence because it is a central dependency for recording state changes across the system.
+
+## 62. Human decisions, corrections and clarifications
+
+The human contributor accepted and froze the following decisions.
+
+### RR-18 — Clock abstraction and ownership
+
+1. Retain `TimePoint` as `std::chrono::steady_clock::time_point`.
+2. Introduce abstract `IClock` with `now() const`.
+3. Restriction Registry receives a non-owning `IClock&`.
+4. The clock implementation must outlive the Registry.
+5. Registry manages the clock implementation lifetime in V1 because it is currently the only consumer.
+6. A controllable fake clock may be injected for deterministic tests.
+
+### RR-19 — Autonomous cooldown expiration
+
+7. Expiration occurs when `now >= expires_at`.
+8. Expiration is processed internally during `assessRestrictions()`.
+9. All eligible expired active restrictions are processed before assessment construction.
+10. The Registry captures the clock once per assessment and uses the same timestamp for all expiration comparisons.
+11. No separate externally callable expiration method is introduced.
+
+### RR-20 — Expiration versioning and idempotency
+
+12. Successful expiration increments the record version exactly once.
+13. Status transition and version increment form one atomic logical modification.
+14. Only ACTIVE restrictions are eligible for expiration.
+15. Repeated assessments do not modify an already EXPIRED record.
+16. Version exhaustion prevents expiration without overflow or partial mutation.
+
+### RR-21 — Expiration event recording
+
+17. Restriction Registry creates and requests append of its own expiration events.
+18. Expiration events belong to `RestrictionRegistryEvents`.
+19. The event contains the agreed identity, timestamp, type, source, restriction information, previous/new status, 
+    previous/new version and original expiration deadline.
+20. The event timestamp uses the captured assessment timestamp.
+21. Event append must succeed before Registry commits expiration.
+22. Post-append record mutation must be non-throwing.
+23. Append failure leaves the restriction record unchanged.
+24. Every successful expiration produces exactly one event.
+
+### RR-22 — Consolidated assessment
+
+25. Retain the documented `RestrictionInfo` and `RestrictionAssessment` structures.
+26. Assessment returns all restrictions that remain active after expiration processing.
+27. Blocking restrictions require meaningful blocking reasons.
+28. Non-blocking restrictions have empty blocking reasons.
+29. Eligibility is false if any active restriction blocks; otherwise it is true.
+30. Eligibility means progression to Admission Control is permitted, not that execution is authorized.
+31. `next_reassessment_at` represents the earliest known future deterministic reassessment boundary, or `nullopt`.
+32. Retain the V1 no-argument `assessRestrictions()` interface.
+
+### RR-23 — Restriction blocking policies
+
+33. Active `UNRESOLVED_OPERATION` restrictions block progression to Admission Control.
+34. Active `EXECUTOR_HEALTH` restrictions block progression to Admission Control.
+35. Active `COOLDOWN` restrictions block progression to Admission Control.
+36. Active `OTHER_POLICY` restrictions block progression to Admission Control.
+37. All four categories block while ACTIVE in V1.
+38. Each active restriction receives a meaningful deterministic blocking reason.
+39. Runtime returns HOLD and skips Admission Control if any blocking restriction exists.
+40. `OTHER_POLICY` remains generic in V1; detailed policy classification is deferred to V2.
+
+### RR-24 — Exceptions and failure guarantees
+
+41. Expected validation failures use structured result enums.
+42. Unexpected operational failures may propagate as exceptions.
+43. Failed registration leaves no partially registered record.
+44. Failed release or expiration leaves the target record unchanged.
+45. Event append must be all-or-nothing.
+46. Registry state mutation occurs only after successful event append.
+47. Potentially throwing preparation occurs before append; post-append record mutation is non-throwing.
+48. Allocation failure must not leave partial Registry or event records.
+49. Each individual successful state transition is committed independently.
+50. Multi-record assessment is not transactional.
+51. Authorization tokens remain consumed after rejection or exception.
+52. Earlier successful expirations remain committed if a later part of the same assessment fails.
+
+### RR-25 — Event append dependency
+
+53. Registry depends on an abstract event-append contract, not Event Logger internals.
+54. Registry receives a non-owning reference to the append provider.
+55. The provider must outlive Registry.
+56. Expected append outcomes use structured results.
+57. Unexpected failures may propagate as exceptions.
+58. The append contract retains the all-or-nothing guarantee.
+59. Event Logger owns the append-control mechanism.
+60. Append-failure recording and retry details remain deferred to Event Logger design.
+
+### Additional Event Logger requirements
+
+61. Introduce a dedicated Event Append Cooldown Controller for deterministic ordinary-append admission control.
+62. Cooldown duration is configurable and time-based.
+63. The controller uses an injected clock.
+64. The cooldown does not claim to assess or establish actual Event Logger health.
+65. Ordinary append requests are held until the deterministic deadline.
+66. Failure recording must not be trapped behind the same cooldown.
+67. The Registry must retain the identity of the same logical event across retries; retrying must not create a new EventId for the same intended state transition.
+
+### Implementation sequence
+
+68. Event Logger should follow Restriction Registry in the implementation sequence.
+69. Runtime Controller remains last among the major components.
+70. Recovery Policy's exact position relative to Operation Registry remains open for discussion when dependency contracts are examined.
+71. The implementation order should not be treated as frozen beyond the accepted principle of implementing Runtime Controller last.
+
+### Design freeze
+
+72. The human contributor approved freezing all 25 Restriction Registry design decisions, RR-01 through RR-25.
+73. Further implementation discoveries and edge cases may be addressed during implementation.
+74. Frozen decisions should not be silently changed. Any necessary amendment must have a recorded reason, impact and revised decision.
+75. The design phase should not be extended merely to anticipate every possible implementation detail.
+
+## 63. Joint engineering outcomes
+
+### 63.1 Restriction Registry design decisions completed
+
+The complete RR decision series is now accepted:
+
+```text
+RR-01 through RR-25
+```
+
+The decisions cover:
+
+- Restriction registration and initial status.
+- Record versioning and terminal-state immutability.
+- Restriction categories and statuses.
+- Record fields and time representation.
+- Activation authorization.
+- Registry-generated creation timestamps.
+- Registration atomicity.
+- Registry storage and lookup.
+- RestrictionRecord construction and ownership.
+- Detached snapshots.
+- Individual lookup.
+- Filtered inspection.
+- Query semantics.
+- Separate release authorization.
+- Release result codes.
+- Release validation order.
+- Clock abstraction and ownership.
+- Autonomous expiration.
+- Expiration versioning and idempotency.
+- Expiration event recording.
+- Consolidated assessment.
+- Blocking policies.
+- Exception safety and failure guarantees.
+- Event append dependency and cooldown-control requirements.
+
+**All 25 RR design decisions are frozen.**
+
+### 63.2 Event Logger implementation priority
+
+The implementation sequence was revised to place Event Logger immediately after Restriction Registry.
+
+This is intended to establish the central historical event-recording capability early, before implementing the components that depend on it.
+
+### 63.3 Deferred Event Logger design work
+
+The following requirements must be carried into the Event Logger design:
+
+1. Event append is all-or-nothing.
+2. Append failure must itself be recorded before the Registry retries the original logical event.
+3. Failure recording must not be blocked by the ordinary append cooldown.
+4. The ordinary append path uses deterministic cooldown admission control.
+5. The cooldown does not imply actual health assessment or automatic repair.
+6. The original logical event identity must remain stable across retries.
+7. The mechanism for failure recording, retry ordering, and handling failure of the failure-recording mechanism remains undecided.
+
+### 63.4 Proposed implementation sequence
+
+The sequence currently under consideration is:
+
+```text
+Restriction Registry
+        ↓
+Event Logger and Event Append Cooldown Controller
+        ↓
+Admission Control
+        ↓
+Operation Registry
+        ↓
+Recovery Policy
+        ↓
+Remaining supporting components and contracts
+        ↓
+Runtime Controller
+        ↓
+Architectural consistency review
+        ↓
+Unit testing
+        ↓
+Integration testing
+        ↓
+End-to-end acceptance testing
+```
+
+This is a working proposal, not a fully frozen implementation order. The exact placement of Recovery Policy and any 
+dependency-driven adjustments will be discussed when implementation planning reaches those components.
+
+The following principles are fixed:
+
+- Runtime Controller remains last among the major components.
+- Components retain ownership of their internal data and responsibilities.
+- Shared contracts may be established ahead of implementation.
+- Earlier interfaces may be revised if genuine architectural dependencies require it.
+- Runtime Controller must integrate collaborators rather than absorb their internal responsibilities.
+
+### 63.5 Transition to implementation
+
+The next phase is Restriction Registry implementation.
+
+The first activity will be to apply the Component Design Blueprint to Restriction Registry, map the accepted RR decisions to its 
+data structures and interfaces, inspect the current repository structure, and prepare an incremental implementation plan.
+
+No Registry source code was implemented during this session.
+
+## 64. Technical concepts and learning
+
+### 64.1 Ownership follows architectural responsibility
+
+A utility should remain within the component that needs it unless shared consumption or an explicitly parent-owned capability justifies promoting it.
+
+The number of consumers alone does not determine ownership.
+
+### 64.2 Deterministic time and testability
+
+An injected clock separates time-dependent logic from the system clock.
+
+This permits deterministic expiration tests without sleeping or depending on real elapsed time.
+
+### 64.3 Expiration is a state transition
+
+Expiration is not merely a query against a timestamp. It changes the restriction's status and version, requires historical recording, and must preserve idempotency.
+
+### 64.4 Current state and event history
+
+The Registry owns current restriction state. Event Logger owns historical event records.
+
+The event must be successfully appended before the corresponding Registry state transition is committed.
+
+### 64.5 Exception safety and transaction boundaries
+
+A strong guarantee for one state modification does not imply that a multi-record assessment is transactional.
+
+Each successful expiration is independently committed. A later failure does not roll back earlier successful transitions.
+
+### 64.6 Admission control versus health monitoring
+
+A deterministic cooldown can control when another append attempt is permitted without claiming that the underlying Event Logger has recovered.
+
+A timer establishes eligibility for another attempt, not proof of health.
+
+### 64.7 Interface dependency versus implementation coupling
+
+A narrow abstract append contract allows Restriction Registry to request event recording without depending on Event Logger's internal storage.
+
+The concrete Event Logger and its append-control mechanism remain independently designed components.
+
+### 64.8 Design freeze versus implementation completeness
+
+Freezing design decisions means that the accepted architectural contracts are stable enough to guide implementation.
+
+It does not mean every implementation edge case is already known, nor does it establish that the component has been implemented, compiled or tested.
+
+Implementation may reveal genuine ambiguities or contradictions. Those should be documented and resolved through 
+controlled amendments rather than by silently changing frozen decisions.
+
+## 65. Code / structures / interfaces discussed or implemented
+
+No source code was created or modified during this session.
+
+The following interfaces and structures were discussed and retained as design contracts:
+
+```cpp
+using TimePoint =
+    std::chrono::steady_clock::time_point;
+```
+
+```cpp
+class IClock {
+public:
+    virtual ~IClock() = default;
+    virtual TimePoint now() const = 0;
+};
+```
+
+```cpp
+struct RestrictionInfo {
+    RestrictionId restriction_id;
+    RestrictionType type;
+    bool blocks_execution;
+    std::string blocking_reason;
+};
+```
+
+```cpp
+struct RestrictionAssessment {
+    bool eligible;
+    std::vector<RestrictionInfo> active_restrictions;
+    std::optional<TimePoint> next_reassessment_at;
+};
+```
+
+```cpp
+RestrictionAssessment assessRestrictions();
+```
+
+The Event Logger append interface and Event Append Cooldown Controller remain conceptual design items. 
+Their final class names, result enums, method signatures and failure-recording mechanism have not yet been finalized.
+
+## 66. Review, build and test evidence
+
+| Artefact / activity | Status at end of session |
+|---|---|
+| RR-01 through RR-17 | Previously accepted |
+| RR-18 through RR-23 | Discussed, accepted and frozen |
+| RR-24 | Discussed, accepted and frozen |
+| RR-25 | Discussed, accepted and frozen |
+| Total RR decisions | 25 accepted and frozen |
+| Event Logger failure-recording requirement | Deferred for Event Logger design |
+| Event Append Cooldown Controller | Design requirement accepted; implementation pending |
+| Recovery Policy placement in implementation order | Open for later dependency discussion |
+| Restriction Registry source implementation | Not started |
+| Event Logger source implementation | Not started |
+| Source review during this session | No new source files reviewed |
+| CMake build during this session | Not run |
+| Unit tests during this session | Not run |
+| Integration tests | Pending |
+| Git commit/push during this session | Not confirmed |
+
+No implementation, compilation, testing, commit or push is claimed for today's design session.
+
+## 67. Open issues and risks
+
+1. The Event Logger must define how an append failure can be recorded when the ordinary append mechanism itself has failed.
+2. The failure-recording mechanism must remain available despite the ordinary append cooldown.
+3. The system must define what happens if failure recording itself fails.
+4. Event ordering and retry semantics must preserve the original logical EventId.
+5. The append-control component must distinguish a held request from an attempted append failure.
+6. The Event Logger append contract must preserve all-or-nothing semantics.
+7. The exact interface and result types for Event Logger remain pending.
+8. The exact placement of Recovery Policy relative to Operation Registry remains open.
+9. Restriction Registry implementation must preserve all 25 frozen RR decisions.
+10. Implementation may reveal additional edge cases; any changes to frozen decisions must be documented and justified.
+
+## 68. Next session checkpoint
+
+The next major activity is:
+
+**Restriction Registry — Implementation Phase**
+
+The next session should begin with the Component Design Blueprint:
+
+1. Responsibility and boundary.
+2. Data ownership.
+3. Construction and lifetime.
+4. Strongly typed identity.
+5. Encapsulation and snapshots.
+6. Mutation authority.
+7. Authorization contracts.
+8. Internal validation and invariants.
+9. Restriction lifecycle and expiration.
+10. Structured result types.
+11. Exception-safety guarantees.
+12. Testing requirements.
+
+The implementation should then map the frozen RR-01 through RR-25 decisions to concrete headers, source files, interfaces and implementation tasks.
+
+The Event Logger should follow Restriction Registry. Its design must incorporate the deferred append-failure recording and deterministic cooldown requirements.
+
+**End-of-session status — 17 November 2026:**
+
+- Block 1 — Requirements and System Design: Complete.
+- Block 2.1 — Data Model and Ownership Design: Complete.
+- Block 2.2 — Core Types and Data Model: Implementation substantially complete; current build evidence remains as recorded in the 14 November entry.
+- Restriction Registry design — RR-01 through RR-25: Complete and frozen.
+- RR-24 exception-safety and failure guarantees: Accepted.
+- RR-25 Event Logger dependency contract: Accepted.
+- Event Append Cooldown Controller: Accepted as a V1 design requirement; implementation pending.
+- Event Logger append-failure recording and retry mechanism: Deferred to Event Logger design.
+- Event Logger implementation priority: Immediately after Restriction Registry.
+- Recovery Policy placement: To be revisited when component dependencies are examined.
+- Runtime Controller: Remains last among the major components.
+- Restriction Registry implementation: Next task.
+- Comprehensive unit testing: Deferred until the V1 component interfaces and implementation have stabilized.
+- Integration and end-to-end acceptance testing: Pending.
+
+The Restriction Registry design phase is now formally closed. The next milestone is to translate the frozen decisions into a coherent, 
+buildable C++17 component while preserving the agreed architectural boundaries.
+
+---

@@ -1,4 +1,4 @@
-#include "runtime/lifecycle_authorization.hpp"
+#include "runtime/operation/lifecycle_authorization.hpp"
 
 namespace runtime
 {

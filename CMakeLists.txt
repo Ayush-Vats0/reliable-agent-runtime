@@ -7,12 +7,14 @@ project(ReliableAgentRuntime
 )
 
 add_library(runtime
-    src/execution_attempt.cpp
-    src/lifecycle_authorization.cpp
-    src/operation.cpp
-    src/operation_factory.cpp
-    src/attempt_creation_authorization.cpp
-    src/attempt_status_update_authorization.cpp
+    src/operation/execution_attempt.cpp
+    src/operation/lifecycle_authorization.cpp
+    src/operation/operation.cpp
+    src/operation/operation_factory.cpp
+    src/operation/attempt_creation_authorization.cpp
+    src/operation/attempt_status_update_authorization.cpp
+    src/restriction_registry/restriction_record.cpp
+    src/restriction_registry/restriction_activation_authorization.cpp
 )
 
 target_include_directories(runtime
@@ -25,16 +27,20 @@ target_compile_features(runtime
         cxx_std_17
 )
 
-add_library(move_semantics_check OBJECT
-    tests/move_semantics_check.cpp
+add_library(tests OBJECT
+    tests/operation/move_semantics_check.cpp
+    tests/restriction_registry/compile_time_test.cpp
+    tests/restriction_registry/foundational_types_check.cpp
+    tests/restriction_registry/activation_authorization_compile_time_test.cpp
+    tests/restriction_registry/activation_authorization_public_getter_sig_test.cpp
 )
 
-target_include_directories(move_semantics_check
+target_include_directories(tests
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_compile_features(move_semantics_check
+target_compile_features(tests
     PRIVATE
         cxx_std_17
 )

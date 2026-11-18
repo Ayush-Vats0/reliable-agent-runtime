@@ -1,10 +1,10 @@
 #include <type_traits>
 
-#include "runtime/attempt_id.hpp"
-#include "runtime/operation_id.hpp"
-#include "runtime/restriction_id.hpp"
-#include "runtime/event_id.hpp"
-#include "runtime/execution_attempt.hpp"
+#include "runtime/operation/attempt_id.hpp"
+#include "runtime/operation/operation_id.hpp"
+#include "runtime/restriction_registry/restriction_id.hpp"
+#include "runtime/common/event_id.hpp"
+#include "runtime/operation/execution_attempt.hpp"
 
 static_assert(std::is_nothrow_move_constructible_v<runtime::AttemptId>);
 static_assert(std::is_nothrow_move_constructible_v<runtime::OperationId>);

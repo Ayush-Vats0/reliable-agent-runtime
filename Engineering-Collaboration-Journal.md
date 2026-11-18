@@ -3267,3 +3267,508 @@ The Restriction Registry design phase is now formally closed. The next milestone
 buildable C++17 component while preserving the agreed architectural boundaries.
 
 ---
+
+# Daily Engineering Record — 2026-11-18
+
+## 69. Session objectives
+
+- Establish a component-oriented directory structure for the existing C++17 runtime.
+- Migrate existing source, header and test files into their respective component directories.
+- Verify that the directory migration preserves the existing build.
+- Begin Restriction Registry implementation, following the frozen RR-01 through RR-25 decisions.
+- Implement the first authorization capability: `RestrictionActivationAuthorization`.
+- Establish compile-time checks for its construction restrictions and public getter contracts.
+- Compile and review the implementation before proceeding to the release authorization capability.
+
+## 70. Human → AI: questions, requirements and challenges
+
+The human contributor:
+
+- Continued the Restriction Registry implementation after completing the foundational types and `RestrictionRecord`.
+- Accepted the component-oriented source organization and migrated existing files into component-specific directories.
+- Created `restriction_activation_authorization.hpp` using the proposed interface.
+- Supplied the header contents for review.
+- Requested the implementation of `restriction_activation_authorization.cpp`.
+- Asked which compile-time checks should be used to verify the authorization class.
+- Implemented the compile-time and getter-signature test files.
+- Supplied compiler diagnostics after the initial getter-signature test failed.
+- Corrected the test source and reran the clean CMake build.
+- Confirmed that the complete build succeeded.
+
+The human contributor explicitly accepted the proposed `RestrictionActivationAuthorization` design as consistent with the project architecture and existing conventions.
+
+## 71. AI → Human: analysis, explanations and alternatives
+
+### 71.1 Component-oriented source organization
+
+The component-oriented directory structure was retained.
+
+The guiding principle is that source organization should reflect architectural ownership rather 
+than grouping unrelated types merely because they are headers or implementation files.
+
+The migrated structure includes:
+
+- Operation headers under `include/runtime/operation/`.
+- Operation implementations under `src/operation/`.
+- Operation tests under `tests/operation/`.
+- Restriction Registry types under `include/runtime/restriction_registry/`.
+- Event ID under `include/runtime/common/`.
+- Admission Decision under `include/runtime/admission_control/`.
+- Shared time representation under `include/runtime/common/`.
+- Clock abstraction under `include/runtime/clock/`.
+
+The source include root remains `include/`, so consumers use component-qualified include paths such as:
+
+```cpp
+#include "runtime/operation/operation.hpp"
+```
+
+The migration was followed by a clean build and `git diff --check`.
+
+### 72.2 RestrictionActivationAuthorization design
+
+The activation authorization token was designed as a capability representing Runtime Controller's authorization to register one specific restriction.
+
+Its responsibility is to bind the complete caller-controlled registration specification.
+
+The proposed fields are:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `restriction_id_` | `RestrictionId` | Identifies the authorized restriction |
+| `restriction_type_` | `RestrictionType` | Binds the restriction category |
+| `expires_at_` | `std::optional<TimePoint>` | Binds the optional expiration deadline |
+| `activation_reason_` | `std::string` | Binds the activation justification |
+| `consumed_` | `bool` | Prevents authorization reuse |
+
+`created_at` is deliberately excluded because the Restriction Registry generates it from its injected clock during registration, as established by RR-06.
+
+The access-control model is:
+
+- Private constructor.
+- `RuntimeController` declared as a friend.
+- Copy construction and copy assignment deleted.
+- Move construction and move assignment deleted.
+- Authorization-bound fields declared `const`.
+- `consumed_` is the only mutable field.
+- Public read-only getters.
+- Public `tryConsume()` operation.
+
+The token is intentionally non-copyable and non-movable. It represents a unique authorization capability, not an ordinary transferable data object.
+
+### 73.3 Consumption semantics
+
+The token supports one state transition:
+
+```text
+UNCONSUMED → CONSUMED
+```
+
+The proposed `tryConsume()` contract is:
+
+- First call returns `true`.
+- Subsequent calls return `false`.
+- The method is `noexcept`.
+- There is no reset operation.
+- Consumption remains effective even if Registry registration subsequently fails.
+
+This preserves the authorization-token rule established for the project.
+
+### 73.4 Compile-time verification
+
+The compile-time checks were divided into two groups.
+
+**Construction and ownership properties:**
+
+- No default construction.
+- No copy construction.
+- No copy assignment.
+- No move construction.
+- No move assignment.
+- Normal destruction remains permitted.
+
+**Public API properties:**
+
+- `getRestrictionId()` returns `const RestrictionId&`.
+- `getRestrictionType()` returns `RestrictionType`.
+- `getExpiresAt()` returns `const std::optional<TimePoint>&`.
+- `getActivationReason()` returns `const std::string&`.
+- `tryConsume()` is `noexcept`.
+
+The analysis also distinguished compile-time checks from behavioural tests.
+
+Compile-time assertions can verify type-level restrictions and method signatures. 
+They cannot establish that consumption succeeds exactly once or that a failed registration leaves the token consumed. Those require behavioural tests.
+
+## 74. Human decisions, corrections and clarifications
+
+The human contributor accepted the complete `RestrictionActivationAuthorization` design.
+
+The following decisions are now accepted:
+
+1. Runtime Controller is the sole authorized constructor authority.
+2. The constructor remains private.
+3. Runtime Controller is declared as a friend.
+4. Authorization-bound fields are immutable.
+5. The consumption flag is mutable and initially `false`.
+6. Copy and move construction are deleted.
+7. Copy and move assignment are deleted.
+8. The class exposes read-only getters.
+9. `tryConsume()` is public and `noexcept`.
+10. The token does not contain `created_at`.
+11. The Registry remains responsible for generating the authoritative creation timestamp.
+12. Token consumption is not reversed after registration rejection or failure.
+
+The human contributor also accepted the use of compile-time assertions to verify construction restrictions and public getter signatures.
+
+### 74.1 Correction to the getter-signature test
+
+The initial compilation of `activation_authorization_public_getter_sig_test.cpp` failed.
+
+The compiler reported errors involving:
+
+- `Authorization` not being declared.
+- Invalid template arguments in `std::declval`.
+- Subsequent failures in the getter-signature assertions.
+
+The test source did not establish the `Authorization` alias in the appropriate namespace.
+
+The corrected test introduced:
+
+```cpp
+namespace runtime::tests {
+
+using Authorization = RestrictionActivationAuthorization;
+```
+
+It also explicitly included `<utility>` for `std::declval`.
+
+The corrected test was subsequently compiled successfully.
+
+## 75. Joint engineering outcomes
+
+### 75.1 Component-oriented directory migration
+
+The existing source files were reorganized into component-oriented directories.
+
+The migration preserved the public include root and component-qualified include paths.
+
+The user confirmed:
+
+- Clean CMake configuration.
+- Successful clean compilation.
+- No diagnostics from `git diff --check`.
+
+This established that the directory migration did not break the current build.
+
+### 75.2 RestrictionActivationAuthorization header
+
+The human contributor created:
+
+```text
+include/runtime/restriction_registry/
+    restriction_activation_authorization.hpp
+```
+
+The supplied header was reviewed.
+
+The following were found consistent with the accepted design:
+
+- Required project and standard-library includes.
+- Forward declaration of `RuntimeController`.
+- Deleted copy and move operations.
+- Correct getter declarations.
+- Private constructor.
+- Runtime Controller friendship.
+- Immutable authorization-bound fields.
+- Mutable consumption flag initialized to `false`.
+
+No mandatory header corrections were identified.
+
+### 75.3 RestrictionActivationAuthorization implementation
+
+The implementation was provided and integrated into:
+
+```text
+src/restriction_registry/
+    restriction_activation_authorization.cpp
+```
+
+The implementation includes:
+
+- Constructor definition.
+- Member initialization using the member-initializer list.
+- Getter definitions.
+- `tryConsume()` implementation.
+
+The constructor uses `std::move` to initialize the stored ID, optional expiry and activation reason from its parameters.
+
+The implementation of consumption is:
+
+```cpp
+bool RestrictionActivationAuthorization::tryConsume() noexcept
+{
+    if (consumed_) {
+        return false;
+    }
+
+    consumed_ = true;
+    return true;
+}
+```
+
+The source file was registered in the CMake `runtime` library target.
+
+### 75.4 Compile-time checks
+
+The following test files were included in the build:
+
+```text
+tests/restriction_registry/
+    activation_authorization_compile_time_test.cpp
+
+tests/restriction_registry/
+    activation_authorization_public_getter_sig_test.cpp
+```
+
+The first verifies construction, copy and move restrictions, and destructibility.
+
+The second verifies the public getter signatures and the `noexcept` property of `tryConsume()`.
+
+### 75.5 Clean build
+
+The human contributor reran the complete build using the existing `temp.sh` workflow.
+
+The build successfully compiled the runtime library and all currently registered test object files.
+
+The final output included:
+
+```text
+[ 57%] Building CXX object CMakeFiles/runtime.dir/src/restriction_registry/restriction_record.cpp.o
+[ 64%] Building CXX object CMakeFiles/runtime.dir/src/restriction_registry/restriction_activation_authorization.cpp.o
+[ 64%] Linking CXX static library libruntime.a
+[ 64%] Built target runtime
+
+[ 71%] Building CXX object CMakeFiles/tests.dir/tests/operation/move_semantics_check.cpp.o
+[ 78%] Building CXX object CMakeFiles/tests.dir/tests/restriction_registry/compile_time_test.cpp.o
+[ 85%] Building CXX object CMakeFiles/tests.dir/tests/restriction_registry/foundational_types_check.cpp.o
+[ 92%] Building CXX object CMakeFiles/tests.dir/tests/restriction_registry/activation_authorization_compile_time_test.cpp.o
+[100%] Building CXX object CMakeFiles/tests.dir/tests/restriction_registry/activation_authorization_public_getter_sig_test.cpp.o
+[100%] Built target tests
+```
+
+The final `git diff --check` produced no diagnostics.
+
+## 76. Technical concepts and learning
+
+### 76.1 Capability-based authorization
+
+An authorization token is more than a collection of parameters. It represents permission to perform one specific operation under a defined set of conditions.
+
+Binding the complete registration specification prevents the authorization from being reused with altered caller-controlled metadata.
+
+### 76.2 Immutable authorization data
+
+Declaring the bound fields `const` prevents modification after construction.
+
+This makes the authorization object preserve the exact specification approved by Runtime Controller.
+
+### 76.3 Single-use capabilities
+
+The `consumed_` flag provides an explicit one-time-use mechanism.
+
+The token is not reusable after either successful or unsuccessful processing by the Registry.
+
+### 76.4 Private construction and friendship
+
+C++ access control is used to enforce the constructor boundary.
+
+A private constructor prevents ordinary external code from creating authorization tokens. 
+Friendship grants Runtime Controller access to that constructor without making it public.
+
+### 76.5 Move semantics and initialization
+
+Immutable members must be initialized directly in the member-initializer list.
+
+They cannot be assigned after construction.
+
+`std::move` allows suitable constructor parameters to be used to initialize the stored values without unnecessary copies.
+
+### 76.6 `std::declval` and compile-time API checks
+
+`std::declval<T>()` allows expressions involving a type to be examined in unevaluated contexts such as `decltype` and `noexcept`.
+
+It does not construct an object or execute the method.
+
+This makes it useful for verifying method signatures even when the class has a private constructor.
+
+### 76.7 Compile-time checks versus behavioural tests
+
+A successful compile-time assertion establishes a type-level property.
+
+It does not establish that the runtime state transitions behave correctly.
+
+The authorization class still requires behavioural verification of single-use consumption and Registry failure handling during the systematic testing phase.
+
+## 77. Design decisions and rationale
+
+The following decisions were accepted during this session.
+
+### 77.1 RestrictionActivationAuthorization
+
+- Private constructor.
+- Runtime Controller as sole constructor authority.
+- Complete caller-controlled registration specification bound to the token.
+- Registry-generated `created_at` excluded.
+- Immutable bound fields.
+- Non-copyable and non-movable token.
+- Single-use consumption through `tryConsume()`.
+- No reset operation.
+
+### 77.2 Verification approach
+
+- Use `std::type_traits` for construction and ownership assertions.
+- Use `decltype` and `std::is_same_v` for getter-signature checks.
+- Use `noexcept` expressions to verify the consumption method's exception specification.
+- Keep behavioural tests separate from compile-time checks.
+
+No RR-01 through RR-25 decision was amended during this session.
+
+## 78. Code / structures / interfaces discussed or implemented
+
+### 78.1 Header
+
+```text
+include/runtime/restriction_registry/
+    restriction_activation_authorization.hpp
+```
+
+### 78.2 Source
+
+```text
+src/restriction_registry/
+    restriction_activation_authorization.cpp
+```
+
+### 78.3 Test sources
+
+```text
+tests/restriction_registry/
+    activation_authorization_compile_time_test.cpp
+
+tests/restriction_registry/
+    activation_authorization_public_getter_sig_test.cpp
+```
+
+### 78.4 Public interface
+
+```cpp
+const RestrictionId& getRestrictionId() const noexcept;
+
+RestrictionType getRestrictionType() const noexcept;
+
+const std::optional<TimePoint>& getExpiresAt() const noexcept;
+
+const std::string& getActivationReason() const noexcept;
+
+bool tryConsume() noexcept;
+```
+
+### 78.5 Important implementation detail
+
+The constructor remains private. Therefore, ordinary external test code cannot directly instantiate this token.
+
+A separate behavioural test will need to exercise the token through an authorized construction pathway, 
+such as the eventual Runtime Controller integration or a deliberately designed test seam that does not weaken production access control.
+
+## 79. Review, build and test evidence
+
+| Artefact / activity | Status at 18 November 2026, 15:30 IST |
+|---|---|
+| Component-oriented directory migration | Completed |
+| Migration clean build | Confirmed successful |
+| `git diff --check` after migration | No diagnostics |
+| Restriction Registry foundational types | Previously implemented and compiled |
+| `RestrictionRecord` | Previously implemented, reviewed and compiled |
+| Activation authorization design | Accepted |
+| Activation authorization header | Implemented and reviewed |
+| Activation authorization source | Implemented |
+| CMake source registration | Completed |
+| Authorization compile-time checks | Compiled |
+| Getter-signature checks | Compiled after correction |
+| Full clean CMake build | Successful |
+| Runtime behavioural tests for token consumption | Not yet performed |
+| Registry registration integration | Not yet implemented |
+| Git commit/push for today's changes | Not confirmed |
+
+The successful build establishes that the current registered source and test object files compile and the runtime static library links.
+
+It does not establish runtime correctness of the token's consumption behaviour.
+
+## 80. Open issues and risks
+
+1. Behavioural tests for first-use success and subsequent-use rejection remain pending.
+2. Registry registration must verify the token's complete binding against the registration request.
+3. Registry registration must consume authorization before processing validation, consistent with the accepted token policy.
+4. A failed registration must not restore token usability.
+5. Runtime Controller's eventual construction pathway must preserve sole constructor authority.
+6. The token's private constructor means behavioural testing requires an appropriate authorized construction path.
+7. No Registry registration implementation has yet been completed.
+8. No Event Logger integration has yet been completed.
+9. No Git commit or push for today's changes has been confirmed.
+
+## 81. Next session checkpoint
+
+The next task is:
+
+**Increment 3 — RestrictionReleaseAuthorization**
+
+The next authorization token will represent Runtime Controller's permission to release one specific existing restriction.
+
+Its bound fields are:
+
+```cpp
+RestrictionId restriction_id;
+RestrictionType restriction_type;
+std::uint64_t expected_version;
+std::string release_reason;
+bool consumed;
+```
+
+The design should preserve the capability-security conventions established for activation authorization while respecting the different semantics of release.
+
+The next session should proceed in this order:
+
+1. Define the responsibility and authorization boundary.
+2. Examine the four bound fields and their immutability.
+3. Define constructor privacy and Runtime Controller friendship.
+4. Define copy/move restrictions.
+5. Define getters and `tryConsume()`.
+6. Review and accept the design.
+7. Implement the header.
+8. Implement the source.
+9. Add compile-time checks.
+10. Compile and review the result.
+
+After both authorization tokens are complete, implementation can proceed toward the Registry's registration and release interfaces.
+
+**End-of-session status — 18 November 2026, 15:30 IST:**
+
+- Component-oriented source organization: Completed and clean-build verified.
+- Block 2.2 — Core Types and Data Model: Continuing.
+- Restriction Registry foundational types: Implemented and compiled.
+- `RestrictionRecord`: Implemented, reviewed and compiled.
+- `RestrictionActivationAuthorization`: Designed, accepted, implemented and compiled.
+- Authorization compile-time checks: Compiled successfully.
+- Getter-signature checks: Compiled successfully after correction.
+- Runtime behavioural testing: Pending.
+- `RestrictionReleaseAuthorization`: Next task.
+- Registry registration and release implementation: Pending.
+- Event Logger: Pending.
+- Runtime Controller: Remains last among the major components.
+
+The session established the first concrete authorization capability in the Restriction Registry implementation. 
+Its type-level access restrictions and public interface now have successful compilation evidence. 
+The next milestone is to implement the separate release capability without weakening the authorization boundaries already established.
+
+---

@@ -1,6 +1,6 @@
-#include "runtime/operation.hpp"  //operation.hpp declares the class whose member functions are implemented here
-#include "runtime/attempt_creation_authorization.hpp"
-#include "runtime/attempt_status_update_authorization.hpp"
+#include "runtime/operation/operation.hpp"  //operation.hpp declares the class whose member functions are implemented here
+#include "runtime/operation/attempt_creation_authorization.hpp"
+#include "runtime/operation/attempt_status_update_authorization.hpp"
 #include <limits>
 #include <utility>
 

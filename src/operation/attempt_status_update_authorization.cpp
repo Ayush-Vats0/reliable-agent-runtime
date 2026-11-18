@@ -1,4 +1,4 @@
-#include "runtime/attempt_status_update_authorization.hpp"
+#include "runtime/operation/attempt_status_update_authorization.hpp"
 
 namespace runtime
 {

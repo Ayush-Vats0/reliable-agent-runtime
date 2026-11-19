@@ -3772,3 +3772,653 @@ Its type-level access restrictions and public interface now have successful comp
 The next milestone is to implement the separate release capability without weakening the authorization boundaries already established.
 
 ---
+
+# Daily Engineering Record — 2026-11-19
+
+## 82. Session objectives
+
+- Complete the Restriction Registry implementation using the accepted RR design decisions.
+- Implement the Registry interface and its lookup and query operations.
+- Implement restriction registration with single-use authorization and event-before-state commit ordering.
+- Implement restriction release with version validation and event-before-state commit ordering.
+- Implement autonomous expiration processing and consolidated restriction assessment.
+- Integrate the Registry implementation into the CMake runtime library.
+- Review the complete Registry implementation and verify compilation.
+- Confirm the next component in the implementation sequence.
+- Preserve the agreed decision to defer behavioural testing until all project components have been implemented.
+
+## 83. Human → AI: questions, requirements and challenges
+
+The human contributor:
+
+- Accepted the proposed `RestrictionRegistry` class interface.
+- Created `restriction_registry.hpp` and supplied it for review.
+- Added the explicit `restriction_id.hpp` include after the header review.
+- Supplied the exact definitions of `RestrictionQuery`, `RestrictionSnapshot` and `RestrictionRecord` before implementing lookup and query operations.
+- Supplied the activation authorization and record implementations before implementing registration.
+- Asked why the `RestrictionRegisteredEvent` initializer contained the literal `1`.
+- Supplied the actual CMake build output and corrected the CMake source registration so that `restriction_registry.cpp` was compiled.
+- Supplied the release authorization header, implementation and result enumeration before implementing release.
+- Supplied the assessment structures before implementing expiration processing.
+- Ran the clean build after each major implementation increment.
+- Supplied the complete `restriction_registry.cpp` for final review.
+- Corrected the assistant's proposed testing sequence by reminding it that behavioural testing had already been agreed to 
+  occur only after all project components were implemented.
+- Asked for a clear statement of the Registry's completion status, remaining work and current project position.
+- Requested an append-ready journal entry following the existing journal format.
+
+## 84. AI → Human: analysis, explanations and alternatives
+
+### 84.1 RestrictionRegistry interface
+
+The proposed Registry interface was reviewed against the accepted ownership and responsibility boundaries.
+
+The Registry stores only:
+
+- A non-owning `IClock&` dependency.
+- A non-owning `IEventAppender&` dependency.
+- Its authoritative `std::vector<RestrictionRecord>` collection.
+
+Its default constructor, copy operations and move operations are deleted.
+
+The constructor simply stores the injected references. It does not invoke either dependency or perform registration or expiration work.
+
+One direct include was added for `restriction_id.hpp`, because `RestrictionId` appears in the public method interface. This avoids relying on transitive inclusion.
+
+### 84.2 Lookup and query operations
+
+The implementation of:
+
+```cpp
+std::optional<RestrictionSnapshot> getRestriction(
+    const RestrictionId& restriction_id) const;
+
+std::vector<RestrictionSnapshot> queryRestrictions(
+    const RestrictionQuery& criteria) const;
+```
+
+was developed.
+
+The Registry uses linear search over its authoritative record vector, consistent with the accepted V1 design.
+
+`getRestriction()` returns a detached snapshot or `std::nullopt`.
+
+`queryRestrictions()` supports optional restriction-type and status filters using AND semantics.
+
+Neither method triggers expiration processing or accesses the clock.
+
+The distinction between a stored record snapshot and an assessment-specific `RestrictionInfo` was retained.
+
+### 84.3 Registration and authorization validation
+
+The registration implementation was developed around the accepted validation and commit sequence:
+
+1. Consume the activation authorization.
+2. Validate authorization identity and basic consistency.
+3. Reject duplicate restriction identifiers.
+4. Validate restriction-type and expiration metadata.
+5. Capture `created_at` from the injected clock.
+6. Verify that an optional expiry is strictly later than `created_at`.
+7. Construct the candidate record and registration event.
+8. Prepare vector capacity.
+9. Append the event.
+10. Insert the record only after successful event append.
+
+The analysis distinguished three validation outcomes:
+
+- `AUTHORIZATION_MISMATCH` for malformed authorization contents.
+- `INVALID_RESTRICTION_METADATA` for a recognized restriction type with an invalid expiry policy.
+- `EXPIRATION_NOT_IN_FUTURE` when otherwise valid expiry metadata does not satisfy the time requirement.
+
+The authorization remains consumed after rejection or an exception. It is not reset for another registration attempt.
+
+### 84.4 Why the initial version is 1
+
+The human contributor asked why the registration event contains a literal `1`.
+
+The explanation was that every newly registered restriction begins at version 1, as established by RR-26.
+
+Registration initializes the record; it does not increment an existing version.
+
+A subsequent successful transition increments the version exactly once.
+
+For example:
+
+| Operation | Status | Version |
+|---|---|---:|
+| Registration | ACTIVE | 1 |
+| Release | RELEASED | 2 |
+| Expiration | EXPIRED | 2 |
+
+The registration event records the initial version so that its historical representation agrees with the newly created record.
+
+A named constant such as `INITIAL_RESTRICTION_VERSION` was suggested as an optional readability improvement.
+
+### 84.5 Release authorization and stale-version protection
+
+The release implementation was developed using the exact public getters of `RestrictionReleaseAuthorization`.
+
+Its validation sequence covers:
+
+1. Authorization consumption.
+2. Basic authorization consistency.
+3. Restriction lookup.
+4. Authorization-to-record identity and type binding.
+5. Record integrity.
+6. Existing terminal status.
+7. Expected-version comparison.
+8. Release justification.
+9. Transition validity.
+10. Version exhaustion.
+11. Release-event preparation and append.
+12. State transition to `RELEASED`.
+
+The expected version prevents an authorization created against an older record state from releasing a newer state.
+
+The release event records the previous and new versions, previous and new statuses, and release reason.
+
+### 84.6 Expiration assessment
+
+The implementation of:
+
+```cpp
+RestrictionAssessmentResult assessRestrictions();
+```
+
+was developed.
+
+The analysis preserved the accepted expiration rules:
+
+- The clock is captured exactly once per assessment.
+- Expiration is due when `expires_at <= assessment_time`.
+- Only active records with an expiry are considered.
+- Each successful expiration is independently committed.
+- Event append must succeed before the record transitions to `EXPIRED`.
+- A failed append leaves the record active.
+- Failed append attempts are reported through `RestrictionExpirationFailure`.
+- The assessment is constructed from records that remain active after expiration processing.
+
+The assessment also computes:
+
+- `eligible`, based on whether any active blocking restriction remains.
+- `active_restrictions`, containing the active restrictions and their blocking reasons.
+- `next_reassessment_at`, representing the earliest known future expiry.
+
+`eligible = true` means the request may proceed to Admission Control. It does not authorize execution.
+
+### 84.7 Version exhaustion and exception behaviour
+
+The implementation checks for maximum version capacity before incrementing.
+
+A restriction whose version has reached `std::numeric_limits<std::uint64_t>::max()` cannot undergo another versioned transition.
+
+For expiration, such a record remains active and continues to block execution.
+
+The analysis also distinguished individual state-transition guarantees from multi-record transaction guarantees.
+
+A successful expiration remains committed even if a later expiration fails. The assessment is not an all-or-nothing transaction.
+
+The implementation provides in-memory exception consistency, not crash consistency across process termination.
+
+## 85. Human decisions, corrections and clarifications
+
+The following decisions and implementation conventions were confirmed or retained:
+
+1. The `RestrictionRegistry` interface was accepted.
+2. The Registry owns its authoritative record vector.
+3. `IClock` and `IEventAppender` are non-owning dependencies that must outlive the Registry.
+4. The Registry has no additional cached state or secondary index.
+5. Lookup and query return detached snapshots.
+6. Query filters use AND semantics.
+7. Lookup and query do not trigger expiration processing.
+8. Registration consumes authorization before validation.
+9. Registration rejects duplicate IDs rather than generating replacement identifiers.
+10. Every new restriction begins at version 1.
+11. Registration does not increment the initial version.
+12. Event ID generation belongs to the Event Logger.
+13. Event ID generation does not itself append an event.
+14. Unused generated Event IDs are not reused; gaps are acceptable.
+15. Registration prepares storage before event append.
+16. The Registry commits the record only after successful event append.
+17. Release authorization binds the restriction ID, type, expected version and release reason.
+18. Release checks the expected version against the current record.
+19. Release events are appended before the state transition is committed.
+20. Expiration processing captures the clock once per assessment.
+21. Expiration events are appended before their corresponding state transitions.
+22. Successful expirations are independently committed.
+23. Append failures are reported through the assessment result wrapper.
+24. A failed expiration append leaves the restriction active.
+25. Version exhaustion prevents the transition and does not wrap the version.
+26. The original `RestrictionAssessment` structure remains unchanged; `RestrictionAssessmentResult` wraps it together with expiration failures.
+27. `RestrictionExpirationFailure` retains the restriction ID, generated Event ID and append result.
+28. Behavioural testing remains deferred until all project components have been implemented.
+
+### 85.1 Testing-sequence correction
+
+The assistant proposed beginning behavioural testing immediately after the Registry implementation.
+
+The human contributor correctly reminded the assistant that the project already had an agreed testing sequence: 
+testing would begin after implementation of all project components.
+
+The assistant accepted the correction.
+
+No fake clock, fake event appender or Registry behavioural test suite was implemented during this session.
+
+The Registry test topics were retained for the later testing phase.
+
+## 86. Joint engineering outcomes
+
+### 86.1 RestrictionRegistry header
+
+The human contributor created:
+
+```text
+include/runtime/restriction_registry/
+    restriction_registry.hpp
+```
+
+The header was reviewed and accepted after adding the explicit `restriction_id.hpp` include.
+
+Its public operations are:
+
+```cpp
+RestrictionRegistrationResult registerRestriction(
+    RestrictionActivationAuthorization& authorization);
+
+RestrictionReleaseResult releaseRestriction(
+    RestrictionReleaseAuthorization& authorization);
+
+std::optional<RestrictionSnapshot> getRestriction(
+    const RestrictionId& restriction_id) const;
+
+std::vector<RestrictionSnapshot> queryRestrictions(
+    const RestrictionQuery& criteria) const;
+
+RestrictionAssessmentResult assessRestrictions();
+```
+
+### 86.2 Restriction Registry implementation
+
+The human contributor created:
+
+```text
+src/restriction_registry/
+    restriction_registry.cpp
+```
+
+The implementation contains:
+
+- Constructor and dependency initialization.
+- Restriction lookup.
+- Filtered restriction query.
+- Registration.
+- Release.
+- Expiration processing.
+- Consolidated restriction assessment.
+
+The anonymous namespace contains internal validation and assessment helpers, including:
+
+- `containsNonWhitespace()`
+- `isValidRestrictionType()`
+- `hasValidExpirationMetadata()`
+- `blockingReasonFor()`
+
+The Registry uses the private access granted by `RestrictionRecord` friendship to inspect and manage its owned records.
+
+### 86.3 Registration event construction
+
+The registration event contains:
+
+- Restriction ID.
+- Restriction type.
+- Initial status `ACTIVE`.
+- Initial version `1`.
+- Optional expiry.
+- Activation reason.
+
+The event envelope contains its generated Event ID and creation timestamp.
+
+### 86.4 Release event construction
+
+The release event records:
+
+- Restriction ID and type.
+- Previous status and new status.
+- Previous version and new version.
+- Release reason.
+
+The event timestamp is captured through the injected clock.
+
+### 86.5 Expiration event construction
+
+The expiration event records:
+
+- Restriction ID and type.
+- Previous status and new status.
+- Previous version and new version.
+- Expiration timestamp.
+
+The event envelope uses the assessment's single captured timestamp.
+
+### 86.6 Assessment result structures
+
+The following structures are used:
+
+```cpp
+struct RestrictionAssessmentResult
+{
+    RestrictionAssessment assessment;
+    std::vector<RestrictionExpirationFailure> expiration_failures;
+};
+```
+
+```cpp
+struct RestrictionExpirationFailure
+{
+    RestrictionId restriction_id;
+    EventId event_id;
+    EventAppendResult append_result;
+};
+```
+
+These preserve the original assessment interface while exposing expiration append failures separately.
+
+### 86.7 CMake integration
+
+The new implementation was added to the `runtime` static library source list:
+
+```text
+src/restriction_registry/restriction_registry.cpp
+```
+
+An earlier build did not show this file among the compiled sources. The human contributor corrected the CMake integration and reran the clean build.
+
+The subsequent output explicitly confirmed compilation of `restriction_registry.cpp`.
+
+## 87. Technical concepts and learning
+
+### 87.1 Dependency injection and non-owning references
+
+The Registry receives its clock and event appender through constructor injection.
+
+It does not own these dependencies. Their lifetime must exceed the Registry's lifetime.
+
+This separates the Registry's responsibilities from concrete time and event-storage implementations.
+
+### 87.2 Detached snapshots
+
+Returning a snapshot rather than an internal record reference prevents callers from modifying Registry-owned state.
+
+A caller can modify its own snapshot without changing the authoritative record.
+
+### 87.3 Capability-based authorization
+
+The activation and release authorization objects represent specific permissions, not merely collections of parameters.
+
+Their bound fields preserve the approved operation specification, while their consumed state prevents reuse.
+
+### 87.4 Optimistic version checking
+
+The expected-version check prevents stale authorization from changing a record whose state has already changed.
+
+The Registry compares the authorization's expected version with the current record version before committing the transition.
+
+### 87.5 Event-before-state commit
+
+The Registry prepares the event and asks the appender to accept it before changing the record.
+
+This avoids a successful Registry state transition without a corresponding successfully appended event, under the agreed in-memory exception guarantees.
+
+### 87.6 Independent expiration commits
+
+An assessment can process multiple due restrictions without requiring one transaction covering all of them.
+
+Each successful expiration is committed independently. A later append failure does not undo earlier successful expirations.
+
+### 87.7 Deterministic time
+
+Using an injected clock and capturing its value once per assessment makes expiration comparisons deterministic.
+
+The same captured timestamp is used for all expiration decisions within that assessment.
+
+### 87.8 Version exhaustion
+
+Unsigned version counters must not silently wrap.
+
+Checking against the maximum value before incrementing preserves monotonic version semantics.
+
+### 87.9 Compilation versus behavioural verification
+
+The successful CMake build establishes that the implementation compiles and links.
+
+It does not establish that registration, release, expiration and event-failure behaviour are correct at runtime.
+
+These behaviours remain subject to the final testing phase.
+
+## 88. Design decisions and rationale
+
+The Registry implementation preserves the accepted RR decisions and the additional Registry implementation decisions established during the recent design work.
+
+The relevant later decisions are:
+
+| Decision | Subject |
+|---|---|
+| RR-26 | Registration initializes version to 1 |
+| RR-27 | Distinguish invalid metadata from expiry not in the future |
+| RR-28 | Duplicate restriction ID rejection |
+| RR-29 | Registration validation precedence |
+| RR-30 | Non-owning clock and event-appender dependencies |
+| RR-31 | Registration event-before-record commit |
+| RR-32 | Event ID generation ownership |
+| RR-33 | Event ID generation contract |
+| RR-34 | Registration event includes activation reason |
+| RR-35 | Detached event representation |
+| RR-36 | Authorization mismatch semantics |
+| RR-37 | Registry ownership and special-member restrictions |
+| RR-38 | Registry constructor contract |
+| RR-39 | Registry internal state |
+| RR-40 | Registry event representation and append interface |
+| RR-41 | Event append failure result propagation |
+| RR-42 | Assessment result wrapper |
+| RR-43 | Expiration failure correlation |
+
+These decisions supplement the earlier RR-01 through RR-25 design.
+
+No behavioural testing decision was changed. Testing remains deferred until the full component implementation is complete.
+
+## 89. Code / structures / interfaces discussed or implemented
+
+### 89.1 Registry header
+
+```text
+include/runtime/restriction_registry/
+    restriction_registry.hpp
+```
+
+### 89.2 Registry source
+
+```text
+src/restriction_registry/
+    restriction_registry.cpp
+```
+
+### 89.3 Existing contracts consumed by the Registry
+
+```text
+include/runtime/restriction_registry/
+    event_appender.hpp
+    event_append_result.hpp
+    restriction_activation_authorization.hpp
+    restriction_release_authorization.hpp
+    restriction_registration_result.hpp
+    restriction_release_result.hpp
+    restriction_record.hpp
+    restriction_registered_event.hpp
+    restriction_released_event.hpp
+    restriction_expired_event.hpp
+    restriction_registry_event.hpp
+    restriction_assessment.hpp
+    restriction_assessment_result.hpp
+    restriction_expiration_failure.hpp
+    restriction_info.hpp
+    restriction_query.hpp
+    restriction_snapshot.hpp
+```
+
+### 89.4 Clock dependency
+
+```cpp
+using TimePoint =
+    std::chrono::steady_clock::time_point;
+
+class IClock {
+public:
+    virtual ~IClock() = default;
+    virtual TimePoint now() const = 0;
+};
+```
+
+### 89.5 Event appender dependency
+
+```cpp
+class IEventAppender {
+public:
+    virtual ~IEventAppender() = default;
+
+    virtual EventId generateEventId() = 0;
+
+    virtual EventAppendResult append(
+        const RestrictionRegistryEvent& event) = 0;
+};
+```
+
+The concrete Event Logger implementation remains pending.
+
+## 90. Review, build and test evidence
+
+The human contributor ran the clean build using the existing `temp.sh` workflow.
+
+The final successful build explicitly included:
+
+```text
+[ 55%] Building CXX object CMakeFiles/runtime.dir/src/restriction_registry/restriction_registry.cpp.o
+[ 61%] Linking CXX static library libruntime.a
+[ 61%] Built target runtime
+```
+
+The test target also compiled successfully:
+
+```text
+[100%] Built target tests
+```
+
+The final `git diff --check` produced no diagnostics.
+
+| Artefact / activity | Status at 19 November 2026 |
+|---|---|
+| Restriction Registry header | Implemented and reviewed |
+| Explicit RestrictionId header dependency | Added |
+| Registry constructor | Implemented and compiled |
+| Lookup | Implemented and compiled |
+| Query | Implemented and compiled |
+| Registration | Implemented and compiled |
+| Release | Implemented and compiled |
+| Expiration processing | Implemented and compiled |
+| Consolidated assessment | Implemented and compiled |
+| CMake source registration | Completed |
+| Clean runtime library build | Successful |
+| Existing test object compilation | Successful |
+| `git diff --check` | No diagnostics |
+| Registry behavioural tests | Deferred |
+| Registry integration tests | Deferred |
+| Full Event Logger implementation | Pending |
+| Git commit/push for today's changes | Not confirmed |
+
+The build target named `tests` compiled the currently registered test translation units. This is not evidence that Registry behavioural tests were executed.
+
+## 91. Open issues and risks
+
+1. Registry behavioural correctness has not yet been established through runtime tests.
+2. The concrete Event Logger and its append-control mechanism remain pending.
+3. The Event Logger must fulfil the all-or-nothing append contract required by the Registry.
+4. The Event Logger's failure-recording and retry mechanism remains to be designed and implemented.
+5. A restriction at maximum version cannot transition and therefore remains active.
+6. Event ID generation and event append can throw; the Registry's exception behaviour must be exercised during final testing.
+7. The Registry depends on the clock and appender references remaining valid throughout its lifetime.
+8. No Git commit or push for today's changes has been confirmed.
+
+### 91.1 Deferred Registry behavioural test checklist
+
+The following topics are retained for the final testing phase:
+
+1. Registration success, duplicate IDs and invalid metadata.
+2. Authorization consumption after success, rejection and exceptions.
+3. Event append rejection without Registry state mutation.
+4. Release success, stale authorization and terminal records.
+5. Expiration boundary where `expires_at == now`.
+6. Multiple expirations with mixed append outcomes.
+7. Version exhaustion.
+8. Snapshot detachment and query filtering.
+9. Assessment eligibility and `next_reassessment_at`.
+10. Fake clock and fake event appender infrastructure.
+
+These tests will not be implemented before the remaining project components are complete.
+
+## 92. Next session checkpoint
+
+**The Restriction Registry implementation is complete and compilation-verified.**
+
+The next major component is:
+
+**Event Logger and Event Append Cooldown Controller**
+
+The implementation should follow the existing design requirements, including:
+
+1. Append-only historical event storage.
+2. Logical component-oriented event domains.
+3. Event ID generation and uniqueness.
+4. All-or-nothing append semantics.
+5. Deterministic append cooldown admission.
+6. Append-failure recording.
+7. Preservation of the original logical Event ID across retries.
+8. Correct retry ordering.
+9. A defined response when failure recording itself fails.
+10. No claim of automatic health recovery merely because cooldown has elapsed.
+
+The exact failure-recording and retry mechanism remains to be designed before implementation.
+
+The broader implementation sequence remains dependency-driven. Runtime Controller remains last among the major components.
+
+Behavioural testing will begin only after all project components have been implemented, as previously agreed.
+
+## 93. End-of-session status — 19 November 2026
+
+- Block 1 — Requirements and System Design: Complete.
+- Block 2.1 — Data Model and Ownership Design: Complete.
+- Block 2.2 — Core Types and Data Model: Implemented to the current project stage.
+- Restriction Registry foundational types: Implemented and compiled.
+- `RestrictionRecord`: Implemented, reviewed and compiled.
+- `RestrictionActivationAuthorization`: Implemented and compiled.
+- `RestrictionReleaseAuthorization`: Implemented and compiled.
+- Restriction Registry interface: Implemented and reviewed.
+- Restriction registration: Implemented and compiled.
+- Restriction release: Implemented and compiled.
+- Restriction lookup and query: Implemented and compiled.
+- Expiration processing and assessment: Implemented and compiled.
+- CMake integration: Completed.
+- Clean build: Successful.
+- `git diff --check`: No diagnostics.
+- Restriction Registry behavioural testing: Deferred.
+- Event Logger and Event Append Cooldown Controller: Next major implementation task.
+- Admission Control and remaining components: Pending.
+- Runtime Controller: Remains last among the major components.
+- Full behavioural, integration and end-to-end testing: Deferred until component implementation is complete.
+- Git commit/push for today's work: Not confirmed.
+
+The Restriction Registry has now moved from a frozen design into a complete, compilation-verified implementation. 
+It preserves the separation between restriction-record ownership, Runtime authorization, event history and admission eligibility.
+
+The next milestone is the Event Logger, which will provide the concrete historical event-recording capability required by the 
+Registry and the other runtime components.
+
+---

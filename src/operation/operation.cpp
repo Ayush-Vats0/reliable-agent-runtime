@@ -137,6 +137,25 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
            return std::nullopt;
      }
 
+    OperationSnapshot Operation::createSnapshot() const
+    {
+           OperationSnapshot snapshot
+           {
+              operation_id,
+              lifecycle_state,
+              {}
+           };
+
+           snapshot.attempts.reserve(attempts.size());
+
+           for (const ExecutionAttempt& attempt : attempts)
+           {
+               snapshot.attempts.push_back(ExecutionAttemptSnapshot{attempt.getAttemptId(), attempt.getOperationId(), attempt.getAttemptNumber(), attempt.getStatus()});
+           }
+
+           return snapshot;
+    }
+
      AttemptCreationResult Operation::tryCreateAttempt(AttemptCreationAuthorization& authorization)
      {
           // Step 1: Consume authorization.

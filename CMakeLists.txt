@@ -17,6 +17,7 @@ add_library(runtime
     src/restriction_registry/restriction_activation_authorization.cpp
     src/restriction_registry/restriction_release_authorization.cpp
     src/restriction_registry/restriction_registry.cpp
+    src/operation_registry/operation_registry.cpp
 )
 
 target_include_directories(runtime

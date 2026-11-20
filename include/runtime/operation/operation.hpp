@@ -16,6 +16,7 @@
 #include "lifecycle_transition_result.hpp"
 #include "attempt_creation_authorization.hpp"
 #include "attempt_status_update_authorization.hpp"
+#include "operation_snapshot.hpp"
 
 namespace runtime
 {
@@ -61,6 +62,9 @@ public:
 
     // Detached attempt lookup
     std::optional<ExecutionAttemptSnapshot> findAttempt(const AttemptId& attempt_id) const;
+
+    // Create a detached snapshot of the Operation and its attempts.
+    OperationSnapshot createSnapshot() const;
 
     // Controlled attempt creation
     AttemptCreationResult tryCreateAttempt(AttemptCreationAuthorization& authorization);

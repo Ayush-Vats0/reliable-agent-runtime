@@ -1,0 +1,19 @@
+#ifndef OPERATION_REGISTRATION_RESULT_HPP
+#define OPERATION_REGISTRATION_RESULT_HPP
+
+namespace runtime
+{
+
+enum class OperationRegistrationResult
+{
+    REGISTERED,
+    NULL_OPERATION,
+    DUPLICATE_OPERATION_ID,
+    EVENT_APPEND_REJECTED,
+    INVALID_EVENT
+};
+
+}
+
+#endif
+

@@ -4422,3 +4422,535 @@ The next milestone is the Event Logger, which will provide the concrete historic
 Registry and the other runtime components.
 
 ---
+
+# Part XIV — Daily Engineering Record — 2026-11-20
+
+## 94. Session objectives
+
+- Begin implementation of the Operation Registry component.
+- Establish the Registry's ownership and responsibility boundaries.
+- Define registration, lookup and snapshot behaviour.
+- Preserve the existing Operation and OperationFactory ownership model.
+- Implement the Registry's core business logic while deferring Event Logger integration.
+- Assemble the implementation, configure CMake and verify compilation.
+- Review the completed source files before moving to Admission Control.
+
+## 95. Human → AI: questions, requirements and challenges
+
+- Confirmed the dependency-driven component implementation sequence.
+- Agreed to begin with Operation Registry.
+- Asked to implement the Registry's business logic without prematurely building the Event Logger.
+- Clarified that supporting interfaces and data structures should be developed as part of the relevant component rather than as a separate preliminary phase.
+- Discussed how Runtime Controller should own and interact with the Registry.
+- Examined how ownership of an Operation should transfer from OperationFactory through Runtime Controller into the Registry.
+- Discussed how the Registry should handle duplicate operation identifiers and invalid registration attempts.
+- Considered whether the Registry should expose direct Operation references, snapshots, or both.
+- Supplied the assembled Registry implementation and build evidence for review.
+
+## 96. AI → Human: analysis, explanations and alternatives
+
+- Explained why the Registry should own Operation instances while Runtime Controller remains the system-level execution authority.
+- Recommended `std::vector<std::unique_ptr<Operation>>` as the V1 ownership container.
+- Explained the distinction between transferring ownership and providing non-owning access to an Operation.
+- Recommended rejecting null Operation pointers and duplicate Operation IDs.
+- Clarified that failed registration must not transfer ownership away from the caller.
+- Recommended non-owning lookup results for internal Runtime use.
+- Explained why detached snapshots are preferable when callers need to inspect Operation state without receiving mutable access to the underlying object.
+- Recommended omitting a removal API in V1 to preserve operation history and avoid introducing unnecessary lifecycle complexity.
+- Reviewed the Registry implementation against the agreed ownership and registration contract.
+
+## 97. Human decisions, corrections and clarifications
+
+The following decisions were accepted:
+
+1. Runtime Controller owns Operation Registry as an internal component.
+2. Operation Registry owns registered Operation instances.
+3. The Registry stores Operations using `std::vector<std::unique_ptr<Operation>>`.
+4. Operation ownership transfers through the established Factory → Runtime Controller → Registry path.
+5. Successful registration transfers ownership to the Registry.
+6. Null or duplicate registration is rejected.
+7. A failed registration retains caller ownership.
+8. Lookup returns non-owning Operation pointers and uses `nullptr` when no matching Operation exists.
+9. Snapshot access is provided through the established Operation snapshot mechanism.
+10. Registry lookup may support snapshot retrieval without exposing unrestricted mutation.
+11. V1 does not require an Operation removal API.
+12. The Registry is non-copyable and non-movable.
+13. An empty Registry is a valid initial state.
+14. `size()` and `empty()` provide basic Registry inspection.
+15. Event Logger integration, event representation, Event ID generation and append-failure semantics are deferred until the Event Logger is designed.
+
+The Registry's business logic was to be implemented first, with its event-related interface treated as provisional.
+
+## 98. Joint engineering outcomes
+
+### 98.1 Operation Registry implementation
+
+The Operation Registry source files were assembled.
+
+The implementation was reviewed for:
+
+- Ownership of registered Operations.
+- Registration validation.
+- Duplicate Operation ID handling.
+- Ownership transfer on successful registration.
+- Ownership preservation on failed registration.
+- Operation lookup.
+- Snapshot retrieval.
+- Registry inspection.
+- Copy and move restrictions.
+
+### 98.2 Source review
+
+The following files were reviewed:
+
+```text
+operation.hpp
+operation_registry.hpp
+operation_registry.cpp
+operation_registration_result.hpp
+operation_snapshot.hpp
+operation.cpp
+```
+
+The source review passed with no mandatory corrections identified.
+
+The Registry remains an interim implementation until its event-recording interface is aligned with the concrete Event Logger and append-control design.
+
+### 98.3 CMake configuration and compilation
+
+The user configured and generated the CMake build.
+
+A clean build completed successfully for both the runtime library and the existing test target.
+
+The build reached:
+
+```text
+[100%] Built target runtime
+[100%] Built target tests
+```
+
+The user also confirmed that:
+
+```bash
+git diff --check
+```
+
+produced no diagnostics.
+
+The successful build establishes compilation and linking of the registered targets. It does not establish Registry behavioural correctness.
+
+## 99. Design decisions and rationale
+
+### 99.1 Registry ownership
+
+The Registry owns the Operations it successfully registers.
+
+This keeps the logical Operation's lifetime under the runtime's internal ownership structure without giving the Registry execution authority.
+
+### 99.2 Ownership transfer
+
+Registration is an ownership boundary.
+
+A successful registration transfers ownership to the Registry. A rejected registration must not accidentally destroy or consume the caller's Operation.
+
+### 99.3 Lookup versus snapshot
+
+A non-owning pointer is useful for internal Runtime coordination, while a detached snapshot provides inspection without exposing the underlying mutable Operation.
+
+These are different access requirements and should not be conflated.
+
+### 99.4 Event integration deferred
+
+The Registry's initial business logic was implemented before the Event Logger's final append contract was available.
+
+This was a deliberate sequencing decision. The existing event-related interface must be reviewed and adjusted when the Event Logger and Event Append Cooldown Controller are constructed.
+
+## 100. Code / structures / interfaces discussed or implemented
+
+The Operation Registry implementation includes the following conceptual elements:
+
+- Registry-owned collection of Operations.
+- Registration result.
+- Operation lookup.
+- Snapshot retrieval.
+- Registry size and emptiness inspection.
+- Ownership-preserving registration failure behaviour.
+
+The exact event-recording interface remains provisional.
+
+## 101. Review, build and test evidence
+
+| Artefact / activity | Status at 20 November 2026 |
+|---|---|
+| Operation Registry source files | Implemented |
+| Operation Registry source review | Passed; no mandatory corrections |
+| CMake configuration and generation | Completed |
+| Clean runtime library build | Successful |
+| Existing test target compilation | Successful |
+| `git diff --check` | No diagnostics |
+| Registry behavioural tests | Deferred |
+| Registry integration tests | Deferred |
+| Event Logger integration | Deferred |
+| Git commit/push | Not confirmed |
+
+The test target reaching 100% is compilation evidence, not proof that Registry behavioural tests were executed.
+
+## 102. Open issues and risks
+
+1. Operation Registry's event-recording interface is provisional.
+2. Registration must later be aligned with the Event Logger's append contract.
+3. The Registry's event-first state mutation behaviour must be reviewed during Event Logger integration.
+4. Behavioural and integration testing remain deferred until the component implementation phase is complete.
+5. No Git commit or push was confirmed for this session.
+
+## 103. Next session checkpoint
+
+The Operation Registry core implementation has been completed and source-reviewed, with successful CMake compilation and linking.
+
+The next planned component was:
+
+**Admission Control**
+
+The implementation sequence remains dependency-driven. Supporting interfaces and data structures will be developed as part of the components that require them.
+
+---
+
+# Part XV — Daily Engineering Record — 2026-11-21
+
+## 104. Session objectives
+
+- Continue Block 3.2: Admission Control design.
+- Finalize the policy evaluation contract.
+- Establish the distinction between policy outcomes and aggregate admission results.
+- Define policy configuration ownership and initialization validation.
+- Preserve the requirement that admission decisions and individual policy decisions be recorded.
+- Reconsider Event Logger implementation sequencing in light of the shared event-recording requirement.
+- Establish the next concrete C++ design task for Admission Control.
+
+## 105. Human → AI: questions, requirements and challenges
+
+- Agreed to review Block 3.2 as a whole before moving into concrete implementation.
+- Emphasized that every Admission Control decision and every individual policy decision must be recorded in the Event Logger.
+- Clarified that the recorded information must identify what was accepted, rejected or errored, why the outcome occurred, and which policy produced it.
+- Proposed making Event Append Cooldown Controller a general append gateway for other components.
+- Confirmed that Runtime Controller must not execute an operation before required pre-execution events have been successfully logged.
+- Raised the possibility that Operation Registry, Restriction Registry and other completed components may have been designed with different Event Logger interfaces.
+- Confirmed that those interfaces may need to be revisited when Event Logger is built.
+- Proposed moving Event Logger implementation earlier in the component sequence.
+- Confirmed that Event Logger should be built immediately after Admission Control is completed.
+- Agreed to preserve event-recording requirements through open interfaces until the concrete Event Logger and append-control contracts are available.
+
+## 106. AI → Human: analysis, explanations and alternatives
+
+- Explained the distinction between request-boundary validation, restriction assessment, admission policy evaluation and action-specific validation.
+- Recommended that Runtime Controller perform narrow preliminary request-boundary checks internally rather than introducing a separate RequestBoundary component.
+- Recommended that Restriction Registry assess active restrictions before Admission Control is invoked.
+- Clarified that restriction-based HOLD should not be duplicated by Admission Control.
+- Recommended that Admission Control remain a generic, configurable policy evaluator rather than a domain-specific policy engine.
+- Explained why policy configuration should be owned by Admission Control rather than supplied by the Agent with every request.
+- Recommended a read-only request and a separate read-only admission context.
+- Explained why policies should return structured results rather than directly modifying runtime state or writing events.
+- Recommended separating aggregate admission decision from evaluation status.
+- Explained why a definitive REJECT can remain valid even when another policy produces an ERROR.
+- Recommended a shared Event Append Cooldown Controller as the single authorized append gateway.
+- Explained why required pre-execution logging failure must prevent execution.
+- Distinguished an append failure before execution from an uncertain execution outcome after execution has begun.
+- Recommended retaining Event Logger integration as an open interface until the concrete logger and append gateway are designed.
+
+## 107. Human decisions, corrections and clarifications
+
+The following decisions were agreed:
+
+1. Runtime Controller remains the Agent-facing system interface.
+2. Runtime Controller performs narrow preliminary request-boundary checks internally.
+3. Request-boundary validation does not replace Action Validator.
+4. Restriction Registry assesses active restrictions and execution eligibility.
+5. Runtime Controller returns restriction-based HOLD when a blocking restriction exists.
+6. Admission Control is invoked only when restriction assessment permits the request to proceed.
+7. Admission Control remains generic and environment-configurable.
+8. Admission Control owns its policy configuration.
+9. Policies are predefined implementations; arbitrary policy scripts and a custom policy DSL are outside V1.
+10. Admission input contains the read-only request and a separate read-only context assembled by Runtime Controller.
+11. Admission Control must not receive unrestricted Runtime Controller or Restriction Registry state.
+12. Individual policy outcomes are `PASS`, `REJECT`, `HOLD` and `ERROR`.
+13. `HOLD` is retained as a reserved future policy outcome; no currently defined V1 admission policy is expected to produce it.
+14. `REJECT` means a policy evaluated successfully and found the request inadmissible.
+15. `ERROR` means the policy evaluation could not be completed reliably.
+16. Aggregate admission decision and evaluation status remain separate.
+17. Policy configuration is fixed and validated during initialization in V1.
+18. An empty policy set is rejected during initialization unless an explicit permissive policy is configured.
+19. Policies are evaluated in deterministic configured order.
+20. Individual policy results are preserved for diagnostics and event recording.
+21. Runtime Controller coordinates recording policy and aggregate results through the event-recording interface.
+22. Policies do not append directly to Event Logger.
+23. Event Append Cooldown Controller will serve as the shared append gateway for runtime components.
+24. Runtime Controller must not authorize execution until required pre-execution events have been successfully appended.
+25. Event Logger integration will remain an open interface until the Event Logger and append-control components are constructed.
+26. Event Logger will be moved forward in the implementation sequence and built immediately after Admission Control.
+
+## 108. Joint engineering outcomes
+
+### 108.1 Admission Control input and responsibility
+
+Admission Control receives:
+
+- The existing Agent action request, read-only.
+- A separate admission context, read-only, containing only facts required by configured policies.
+
+Runtime Controller coordinates context assembly.
+
+Agent-provided claims are not automatically trusted as authoritative context.
+
+Admission Control evaluates the request against its fixed policy configuration and returns a structured result.
+
+### 108.2 Policy outcomes
+
+The individual policy outcome model is:
+
+| Outcome | Meaning |
+|---|---|
+| `PASS` | Policy condition is satisfied |
+| `REJECT` | Policy evaluated successfully and found the request inadmissible |
+| `HOLD` | Reserved for future admission-specific temporary conditions; no V1 policy produces it |
+| `ERROR` | Policy evaluation could not be completed reliably |
+
+Missing information is classified according to the relevant contract.
+
+For example:
+
+- Missing evidence required by a policy may produce REJECT.
+- Missing context that Runtime Controller was required to provide may produce ERROR.
+- Invalid policy configuration is rejected during initialization.
+- Unexpected policy exceptions are represented as evaluation errors.
+
+### 108.3 Aggregate result
+
+The aggregate result preserves:
+
+- Individual policy results.
+- Aggregate admission decision.
+- Evaluation status.
+- Aggregate reason information.
+- Policy-specific reason codes and error information.
+
+The agreed aggregation rules are:
+
+1. Any REJECT produces aggregate decision REJECT.
+2. If there is no REJECT, any ERROR produces evaluation status ERROR and no reliable admission decision.
+3. If there is no REJECT or ERROR, any HOLD produces aggregate decision HOLD.
+4. If all required policies PASS, the aggregate decision is ACCEPT.
+
+A REJECT may coexist with evaluation status ERROR. The definitive rejection is retained while the evaluation error is also reported.
+
+An evaluation ERROR without a definitive rejection must never be treated as ACCEPT.
+
+### 108.4 Policy evaluation sequence
+
+Policies are evaluated in deterministic configured order.
+
+The agreed approach is to preserve individual results and continue evaluating independent policies after a REJECT where safe, 
+so the result can provide a fuller explanation.
+
+An ERROR does not automatically require all remaining evaluations to stop. However, evaluation must stop if continuing would be unsafe or meaningless.
+
+The exact safe-stop rule remains part of the concrete policy evaluation contract.
+
+### 108.5 Policy configuration
+
+Admission Control owns a fixed, environment-specific policy configuration.
+
+Each configured policy conceptually identifies:
+
+- Policy ID.
+- Predefined policy type.
+- Policy-specific configuration.
+- Evaluation order.
+
+Initialization validation includes:
+
+- Duplicate policy ID rejection.
+- Unsupported policy type rejection.
+- Policy-specific configuration validation.
+- Unambiguous evaluation order.
+- Rejection of an empty policy set unless an explicit permissive policy is configured.
+
+Runtime policy mutation is outside V1. Configuration changes require the appropriate reinitialization process.
+
+## 109. Event recording and execution safety
+
+### 109.1 Individual and aggregate admission events
+
+Admission Control must preserve enough structured information to record:
+
+- Every individual policy evaluation.
+- Policy identity.
+- Policy outcome.
+- Reason code.
+- Evaluation error information, where applicable.
+- The aggregate admission decision.
+- Aggregate evaluation status.
+
+For an evaluation involving three policies, the intended recording requirement is three individual policy events plus one aggregate admission event.
+
+### 109.2 Shared append gateway
+
+The Event Append Cooldown Controller will serve as the common append gateway.
+
+Runtime components will not append directly to Event Logger.
+
+The intended responsibility separation is:
+
+- Components prepare structured event information.
+- Runtime Controller coordinates event recording and execution authority.
+- Event Append Cooldown Controller enforces the shared append contract and cooldown behaviour.
+- Event Logger maintains authoritative historical event records.
+
+### 109.3 Fail-closed pre-execution logging
+
+The following invariant was agreed:
+
+> An operation must not begin execution until all required pre-execution events have been successfully appended.
+
+If required logging fails before execution:
+
+- Execution is prevented.
+- The runtime does not treat the admission decision as successfully recorded.
+- The logging failure is surfaced explicitly.
+- The Runtime Controller follows the applicable failure path.
+
+If execution has already begun and its outcome becomes uncertain, the Runtime must not assume that the operation failed. 
+It must use the existing reconciliation and unresolved-outcome mechanisms.
+
+### 109.4 Open interfaces and Event Logger sequencing
+
+The existing Operation Registry and Restriction Registry event-related interfaces were designed before the concrete Event Logger 
+and Event Append Cooldown Controller were implemented.
+
+It was agreed that:
+
+- These interfaces remain open/provisional.
+- They will be reviewed during Event Logger construction.
+- All completed components requiring event recording will be connected to the finalized append gateway.
+- Event Logger integration will not be considered complete merely because a component currently compiles against an interim interface.
+
+## 110. Design decisions and rationale
+
+### 110.1 Admission Control does not own execution authority
+
+Admission Control evaluates policy and returns a structured result.
+
+Runtime Controller remains responsible for interpreting that result, coordinating required event recording and authorizing execution.
+
+An ACCEPT from Admission Control is necessary but not sufficient for execution.
+
+### 110.2 Restriction-based HOLD remains separate
+
+Restriction Registry assesses active restrictions.
+
+Runtime Controller enforces restriction-based HOLD before Admission Control is invoked.
+
+Admission-specific HOLD is retained only as a reserved future capability. A future admission-specific temporary condition would require 
+explicit resolution and re-evaluation behaviour before implementation.
+
+### 110.3 Event recording is a shared runtime requirement
+
+Event recording is not an optional responsibility that each component may implement differently.
+
+A common append gateway establishes one consistent path for recording events and enforcing append cooldown behaviour.
+
+### 110.4 Required logging precedes execution
+
+The Runtime must not execute an operation when its required pre-execution decision records have not been successfully appended.
+
+This preserves evidence of what the Runtime decided before execution was authorized.
+
+### 110.5 Event Logger moved forward
+
+The previously accepted implementation sequence is being adjusted to reflect the event-recording dependency.
+
+The next major component after Admission Control will be:
+
+**Event Logger and Event Append Cooldown Controller**
+
+After their contracts are established, completed components will be revisited and integrated through the common append gateway.
+
+## 111. Code / structures / interfaces discussed or implemented
+
+The following Admission Control structures were discussed conceptually:
+
+- Policy configuration.
+- Policy identity and predefined policy type.
+- Read-only admission input.
+- Read-only admission context.
+- Individual policy result.
+- Aggregate admission result.
+- Aggregate evaluation status.
+- Policy reason and error information.
+
+The primary conceptual operation remains:
+
+```cpp
+evaluate(request, context)
+```
+
+The exact C++ type names, field definitions and interface signatures have not yet been finalized.
+
+No Admission Control implementation or compilation was claimed during this session.
+
+Event Logger and Event Append Cooldown Controller interfaces remain open until their concrete design is completed.
+
+## 112. Review, build and test evidence
+
+| Artefact / activity | Status at 21 November 2026 |
+|---|---|
+| Admission Control responsibility boundaries | Agreed |
+| Policy outcome model | Agreed |
+| Aggregation rules | Agreed |
+| Policy configuration model | Agreed conceptually |
+| Event-recording requirement | Agreed |
+| Shared append gateway responsibility | Agreed |
+| Fail-closed pre-execution logging | Agreed |
+| Event Logger sequencing change | Agreed |
+| Admission Control C++ structures | Pending |
+| Admission Control implementation | Not started |
+| Event Logger implementation | Pending |
+| Event Logger integration | Pending |
+| Behavioural testing | Deferred |
+
+## 113. Open issues and risks
+
+1. The exact C++ policy configuration representation remains to be designed.
+2. The concrete policy result and aggregate result data structures remain to be designed.
+3. The safe-stop rule for policy evaluation errors requires an explicit contract.
+4. The Event Logger event schema must preserve individual policy and aggregate admission outcomes.
+5. Event Append Cooldown Controller append and cooldown semantics remain to be finalized.
+6. Existing Operation Registry and Restriction Registry event interfaces require review against the finalized append contract.
+7. Required event append failure must prevent execution without creating an unsafe or ambiguous lifecycle transition.
+8. Event recording and execution-outcome uncertainty must remain distinct.
+9. No Admission Control implementation, compilation or behavioural testing is claimed.
+
+## 114. Next session checkpoint
+
+Admission Control's conceptual design has progressed through:
+
+- Request boundary and restriction assessment responsibilities.
+- Policy input and context.
+- Policy interface and outcomes.
+- Aggregation rules.
+- Aggregate result model.
+- Policy configuration and initialization validation.
+- Event-recording requirements.
+- Shared append gateway responsibility.
+- Fail-closed pre-execution logging.
+- Revised Event Logger implementation sequence.
+
+The next task is to define the **concrete C++ policy result and aggregate result data structures**, preserving the agreed distinction between 
+admission decision and evaluation status.
+
+After Admission Control is completed, the next major implementation task will be:
+
+**Event Logger and Event Append Cooldown Controller**
+
+All completed components with open event-recording interfaces will then be reviewed and connected to the finalized append gateway.
+
+---

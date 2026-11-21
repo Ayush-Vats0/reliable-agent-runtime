@@ -56,6 +56,19 @@ It returns one of three decisions:
 
 The Runtime Controller enforces the admission decision.
 
+**V1 Scope Note — Admission HOLD**
+
+The `HOLD` admission decision is retained in the architecture as a reserved capability for future extensibility. 
+No currently defined V1 admission policy is expected to produce an admission-specific `HOLD`.
+
+In V1, restriction-based `HOLD` is handled by the Restriction Registry and enforced by the Runtime Controller. 
+Admission Control is not responsible for duplicating restriction-based holds.
+
+Future versions may introduce admission-specific temporary conditions, such as pending external authorization or review, if required by the target environment. 
+Such conditions must be explicitly defined, including their resolution and re-evaluation behaviour, before implementation.
+
+This decision preserves the architectural extension point without introducing an undefined HOLD workflow into V1.
+
 ### 2.4 Cooldown and Health Control
 
 This responsibility manages:

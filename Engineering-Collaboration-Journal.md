@@ -4954,3 +4954,181 @@ After Admission Control is completed, the next major implementation task will be
 All completed components with open event-recording interfaces will then be reviewed and connected to the finalized append gateway.
 
 ---
+
+# Part XVI — Daily Engineering Record — 2026-11-22
+
+## 115. Session objectives
+
+- Review the consolidated Project 1 design after the v0.2 reconciliation.
+- Confirm that the architecture, requirements, state-machine and design-decision documents describe one consistent design.
+- Resolve whether the design should remain open for informal changes or be treated as a frozen implementation baseline.
+- Establish the change-control expectation for implementation.
+- Confirm the next implementation checkpoint without claiming code or build progress.
+
+## 116. Human → AI: questions, requirements and challenges
+
+- Requested a final review and reconciliation of the v0.2 design documents.
+- Examined the design across the Runtime architecture, operation lifecycle, execution and verification semantics, retry/reconciliation safety, 
+  environment integration, and the Warehouse Simulator.
+- Confirmed that the four v0.2 Markdown documents had been updated.
+- Stated that the design could be frozen and explicitly agreed to freeze it.
+- Requested a journal entry for the current session, using the attached Engineering Collaboration Journal as the format and stopping at the current timestamp.
+
+## 117. AI → Human: analysis, explanations and alternatives
+
+- Treated the four design documents as a coordinated baseline rather than independent drafts.
+- Confirmed that the design's authority boundaries remain consistent: the Agent proposes actions, while Runtime Controller retains execution and lifecycle authority.
+- Reaffirmed the separation between logical Operation identity and individual Attempt identity.
+- Reaffirmed that execution status, verification status and lifecycle state represent different dimensions and must not be collapsed.
+- Reaffirmed that pending or unknown execution outcomes require evidence gathering and reconciliation rather than an automatic retry.
+- Reaffirmed that an unresolved operation activates an execution hold and that Runtime Controller controls restriction activation and release.
+- Reaffirmed the three-capability environment integration: Environment Validator, Environment Execution Port and Environment Verifier; 
+  Action Executor remains a Runtime component.
+- Reaffirmed the deterministic, single-process, sequential V1 scope and the Warehouse Simulator's defined action and inventory constraints.
+- Explained that freezing the design does not mean every component has been implemented or verified. 
+  It means implementation should now follow the accepted baseline, and material changes require an explicit design-change decision.
+
+## 118. Human decisions, corrections and clarifications
+
+The following status and decisions were confirmed:
+
+1. The four v0.2 design documents have been updated by the human contributor:
+   - `architecture_v0.2.md`
+   - `state-machine_v0.2.md`
+   - `design-decisions_v0.2.md`
+   - `requirements_v0.2.md`
+2. The v0.2 design baseline is frozen.
+3. The updated documents are authoritative for implementation.
+4. No further informal redesign is to be introduced while implementing the accepted baseline.
+5. A proposed change affecting execution authority, lifecycle transitions, retry safety, ownership or recovery requires an explicit design-change decision.
+6. The project is moving from design reconciliation into implementation.
+7. This session's journal entry must follow the attached journal's daily-record structure and must not claim work beyond the stated cutoff.
+
+## 119. Joint engineering outcomes
+
+### 119.1 Frozen design baseline
+
+The project reached the following milestone:
+
+**Reliable Agent Runtime and Recovery Engine — Design Baseline v0.2: Frozen**
+
+The freeze applies to the reconciled design recorded in the four updated documents. It establishes a stable implementation reference and 
+prevents previously discussed decisions from being reopened casually during coding.
+
+### 119.2 Baseline principles retained
+
+The frozen baseline preserves the following core principles:
+
+- Runtime Controller is the sole authority for lifecycle coordination, execution authorization and execution holds.
+- Operation owns its logical operation data and attempt history; Runtime Controller maintains the registry and coordinates authorized changes.
+- A logical Operation and an ExecutionAttempt have separate identities.
+- Execution, verification and lifecycle state remain separate.
+- `PENDING` and `UNKNOWN` do not independently authorize retry.
+- Reconciliation targets an existing attempt; retry creates a new attempt with a new AttemptId.
+- An unresolved operation remains subject to the execution-hold mechanism.
+- Environment validation, execution and verification are separate capabilities.
+- The Environment Execution Port uses attempt identity to prevent blind duplicate invocation within the defined V1 model; 
+  the design does not claim exactly-once execution across process crashes or external systems.
+- Required pre-execution event records must be successfully appended before execution is authorized.
+- V1 remains deterministic, single-process, sequential and based on the Warehouse Simulator.
+
+These are design commitments. Their implementation and runtime behaviour still require code, compilation and later testing.
+
+### 119.3 Change-control expectation
+
+The freeze distinguishes ordinary implementation choices from changes to the accepted design.
+
+Implementation may proceed within the documented contracts. If implementation reveals a genuine defect, contradiction 
+or missing requirement that cannot be resolved within the baseline, the issue must be raised explicitly. The proposed change should identify:
+
+- The affected requirement, architecture rule, state-machine rule or ADR.
+- The reason the frozen design is insufficient.
+- The behavioural and ownership impact.
+- The documents and interfaces that would need revision.
+- The decision to approve or reject the change.
+
+No such design change was approved during this session.
+
+## 120. Design decisions and rationale
+
+### 120.1 Freeze before implementation expansion
+
+The design had reached sufficient agreement across the principal documents to serve as an implementation baseline.
+
+Freezing reduces the risk of changing authority boundaries or recovery semantics opportunistically while source code is being written. 
+It also makes implementation review more meaningful: code can be checked against a stable set of requirements and contracts.
+
+### 120.2 The freeze is not an implementation milestone
+
+The design freeze does not establish that:
+
+- All planned components have been implemented.
+- All interfaces have been fully coded.
+- The complete project builds.
+- Behavioural tests have passed.
+- Runtime reliability has been demonstrated.
+
+Those milestones must be recorded separately when supported by evidence.
+
+## 121. Code / structures / interfaces discussed or implemented
+
+No new source code, class, interface or CMake change was reported as implemented during this session.
+
+The session concerned design reconciliation, document status and the transition to implementation under the frozen baseline.
+
+The next implementation task remains the concrete C++ definition of Admission Control's policy-result and aggregate-result structures, 
+following the 21 November checkpoint. The implementation must preserve the agreed distinction between:
+
+- Individual policy outcome.
+- Aggregate admission decision.
+- Aggregate evaluation status.
+- Reason and error information.
+
+The exact C++ names and field definitions are to be finalized in the implementation discussion without changing the frozen policy semantics.
+
+## 122. Review, build and test evidence
+
+| Artefact / activity | Status at 22 November 2026, 11:20:12 IST |
+|---|---|
+| Architecture v0.2 document | Human confirmed updated |
+| State-machine v0.2 document | Human confirmed updated |
+| Design-decisions v0.2 document | Human confirmed updated |
+| Requirements v0.2 document | Human confirmed updated |
+| Design reconciliation | Completed to the extent represented by the accepted v0.2 baseline |
+| Design baseline | Frozen by explicit human agreement |
+| New source code | Not reported |
+| New compilation or linking | Not reported |
+| Behavioural testing | Not performed in this session |
+| Runtime behaviour | Not demonstrated in this session |
+
+The status table records only the activity confirmed by the session. It does not infer a build or test result from the design freeze.
+
+## 123. Open issues and risks
+
+1. Implementation must remain consistent with the frozen v0.2 documents.
+2. The concrete C++ policy-result and aggregate-result structures remain to be finalized.
+3. Admission Control implementation is not yet claimed complete.
+4. Event Logger and Event Append Cooldown Controller still require their concrete contracts and implementation.
+5. Previously completed components with provisional event-recording interfaces must be reviewed against the finalized shared append gateway.
+6. Required pre-execution event append failure must continue to prevent execution without being misclassified as an uncertain environment execution.
+7. Any genuine design defect discovered during implementation must be raised through explicit change control rather than silently changing the baseline.
+8. No new compilation, behavioural test or end-to-end runtime result is claimed for this session.
+
+## 124. Next session checkpoint
+
+The v0.2 design baseline is frozen and is now the authoritative reference for implementation.
+
+Resume with:
+
+**Admission Control — concrete C++ policy-result and aggregate-result data structures**
+
+The next implementation discussion should define the required types and fields, then proceed to the policy evaluation contract and implementation. 
+Preserve the agreed policy outcomes and aggregation semantics.
+
+After Admission Control is completed, proceed to:
+
+**Event Logger and Event Append Cooldown Controller**
+
+Their finalized append contract will then be used to review and integrate event-recording interfaces in the already implemented components.
+
+---

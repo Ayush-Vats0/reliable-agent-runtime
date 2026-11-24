@@ -18,6 +18,15 @@ add_library(runtime
     src/restriction_registry/restriction_release_authorization.cpp
     src/restriction_registry/restriction_registry.cpp
     src/operation_registry/operation_registry.cpp
+    src/admission_control/policy_result_aggregator.cpp
+    src/simulated_environment/warehouse_environment_validator.cpp
+    src/simulated_environment/warehouse_simulator.cpp
+    src/admission_control/policy_configuration_structural_validator.cpp
+    src/admission_control/policy_configuration_validator.cpp
+    src/admission_control/action_type_allowlist_policy.cpp
+    src/admission_control/action_type_allowlist_parameters.cpp
+    src/admission_control/policy_factory.cpp
+    src/admission_control/admission_controller.cpp
 )
 
 target_include_directories(runtime
@@ -38,6 +47,15 @@ add_library(tests OBJECT
     tests/restriction_registry/activation_authorization_public_getter_sig_test.cpp
     tests/restriction_registry/restriction_release_authorization_compile_time_test.cpp
     tests/restriction_registry/restriction_release_authorization_public_getter_sig_test.cpp
+    tests/admission_control/policy_result_aggregator_signature_test.cpp
+    tests/common/action_intent_compile_time_test.cpp
+    tests/simulated_environment/warehouse_payloads_compile_time_test.cpp
+    tests/environment/environment_validator_contract_compile_time_test.cpp
+    tests/simulated_environment/warehouse_validated_representations_compile_time_test.cpp
+    tests/simulated_environment/warehouse_environment_validator_compile_time_test.cpp
+    tests/admission_control/policy_configuration_validator_signature_test.cpp
+    tests/admission_control/policy_result_aggregator_signature_test.cpp
+    tests/admission_control/policy_factory_signature_test.cpp
 )
 
 target_include_directories(tests

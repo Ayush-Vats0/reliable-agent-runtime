@@ -5132,3 +5132,1618 @@ After Admission Control is completed, proceed to:
 Their finalized append contract will then be used to review and integrate event-recording interfaces in the already implemented components.
 
 ---
+
+# Part XVII — Daily Engineering Record — 2026-11-23
+
+## 125. Session objectives
+
+- Resume Project 1 — Reliable Agent Runtime and Recovery Engine from the frozen v0.2 design baseline.
+- Use the updated v0.2 requirements, architecture, design decisions and state machine as the authoritative implementation references.
+- Continue Block 2.2 / Agent Action Processing implementation without reopening already-settled design decisions.
+- Establish the Agent Action Processing subsystem boundary and its relationship to Runtime Controller.
+- Continue the Warehouse environment-validation implementation, including immutable request validation and mutable precondition checks.
+- Complete the current Admission Control result-aggregation implementation and establish compile-time interface protection.
+- Continue Admission Control by defining the policy interface, read-only policy context, policy configuration and structural configuration validation.
+- Review implementation evidence and distinguish source completion, compilation and subsystem completion.
+- Correct the implementation sequence where previous assistant responses incorrectly treated Event Logger or Recovery & Reconciliation as part of the 
+  immediate Agent Action Processing work.
+- Preserve the human's engineering-collaboration protocol: inspect actual source and interfaces, discuss the next implementation unit, 
+  provide code for assembly, review the result, compile, and proceed incrementally.
+- Prepare a comprehensive daily journal entry using the existing Engineering-Collaboration-Journal format and the full substantive context of the 
+  23 November transcript and subsequent discussion in this chat.
+
+## 126. Human → AI: questions, requirements and challenges
+
+### 126.1 Continuing from the frozen design
+
+The human contributor initiated the session by asking to continue implementation.
+
+The session was expected to resume from the latest frozen v0.2 baseline rather than restart design discussions. 
+The updated documents and current project checkpoint were to take precedence over older or narrower study-guide descriptions.
+
+The human agreed to proceed through Agent Action Processing and its related implementation work.
+
+### 126.2 Request-processing boundary
+
+The human examined the request-processing flow and the responsibilities of its components.
+
+The discussion covered:
+
+- Agent submission of an `ActionIntent`.
+- Runtime Controller's common request-envelope checks.
+- Environment Validator request validation.
+- Restriction assessment.
+- Admission Control evaluation.
+- Mutable environment preconditions.
+- Operation creation and registration.
+- ExecutionAttempt creation.
+- Required pre-execution event append.
+- Runtime-issued execution authorization.
+- Action Executor and Environment Execution Port.
+- Environment Verifier.
+- Runtime Controller's final disposition and response to the Agent.
+
+The human expected the implementation to follow the accepted architecture rather than introduce duplicate responsibilities or bypasses.
+
+### 126.3 Existing source and type inspection
+
+The human supplied repository command output and existing source/header definitions throughout the session.
+
+This was necessary because the implementation had to use actual project types, namespaces, constructors, accessors, result structures and 
+directory conventions rather than assumed APIs.
+
+The human challenged the assistant when proposed interfaces did not match the existing source, including the namespace mismatch involving `ActionIntent`.
+
+The human also asked for clarification when a function or implementation step could not be located in the current source.
+
+### 126.4 Environment validation and mutable preconditions
+
+The human continued the Warehouse environment-validation implementation.
+
+The work included:
+
+- Common validated representations.
+- Warehouse-specific validated action and expected-outcome wrappers.
+- `WarehouseEnvironmentValidator`.
+- `validateRequest()`.
+- `checkPreconditions()`.
+- Warehouse Simulator state and query interfaces.
+- Action and expected-outcome compatibility.
+- Mutable inventory and location-capacity checks.
+
+The human reported successful builds after the relevant implementation increments and requested that the work proceed to the next component.
+
+### 126.5 Admission Control result aggregation
+
+The human reviewed and implemented the policy-result and aggregate-result structures.
+
+The human supplied compiler output when duplicate member declarations caused a build failure. 
+The assistant was expected to identify the actual source of the error rather than treat it as an aggregator algorithm defect.
+
+The human also challenged the assistant's suggestion to add behavioral tests before the agreed project-wide behavioral-testing phase.
+
+The human asked whether compile-time tests could be added where necessary to protect interfaces and invariants.
+
+### 126.6 Admission Policy and context boundary
+
+The human agreed to continue with the Admission Policy interface and read-only context.
+
+The implementation was expected to:
+
+- Reuse the existing `ActionIntent`.
+- Reuse the existing common `PolicyContext`.
+- Avoid creating parallel request or context types.
+- Preserve policy read-only access.
+- Prevent policies from obtaining unrestricted Runtime Controller or Registry authority.
+- Keep policy configuration fixed after initialization.
+
+### 126.7 Policy configuration
+
+The human continued the Admission Control configuration implementation.
+
+The work included the configuration representation, structural validation, policy identifiers, policy types and parameter storage.
+
+The human supplied the source and build evidence for the structural validator and requested continued progress.
+
+### 126.8 Project sequencing and subsystem completion
+
+The human challenged the assistant when it incorrectly suggested that Agent Action Processing was complete or that 
+Event Logger should begin immediately after the aggregator build.
+
+The human explicitly clarified:
+
+- Event Logger has not been started.
+- Agent Action Processing must be completed before Event Logger begins.
+- Runtime Controller is part of Agent Action Processing and must be developed incrementally alongside its components.
+- Recovery & Reconciliation is a separate subsystem, not part of Agent Action Processing.
+- Event Append Cooldown Controller is deferred with Event Logger.
+
+The human required an accurate remaining-work inventory rather than a completion claim based on one compiled component.
+
+### 126.9 Journal completeness and format
+
+After reviewing the previous journal draft, the human asked whether the entry had actually captured the context and discussion from `Transcript 23 nov 2026.docx`.
+
+The human emphasized that the journal must preserve the substantive work, context, discussion, learning and engineering outcomes 
+in the established format of `Engineering-Collaboration-Journal.md`.
+
+The human then explicitly requested a new entry containing everything completed and discussed on 23 November, 
+including the transcript and the subsequent conversation in this chat through the current response cutoff.
+
+The previous draft was acknowledged as inadequate and was not treated as a complete journal entry.
+
+## 127. AI → Human: analysis, explanations and alternatives
+
+### 127.1 Frozen v0.2 baseline and implementation discipline
+
+The session resumed using the frozen v0.2 design documents.
+
+The assistant explained that the architecture defines Agent Action Processing as a coordinated pipeline rather than a single class. 
+Runtime Controller coordinates the pipeline while individual components perform bounded responsibilities and return structured results.
+
+The implementation should follow the accepted architecture. A genuine design defect or gap must be identified explicitly; 
+it must not be silently resolved by changing a frozen authority boundary or lifecycle rule.
+
+### 127.2 Agent Action Processing flow
+
+The following request-processing sequence was established from the frozen architecture:
+
+1. Agent submits `ActionIntent`.
+2. Runtime Controller performs common envelope checks.
+3. Environment Validator validates the request and produces validated representations.
+4. Restriction Registry assesses active restrictions.
+5. A blocking restriction causes `HOLD` and skips Admission Control.
+6. Admission Control evaluates the request using configured policies.
+7. Runtime validates and enforces the admission result.
+8. Mutable environment preconditions are checked.
+9. OperationFactory creates the Operation.
+10. OperationRegistry registers it.
+11. An ExecutionAttempt is created.
+12. Required pre-execution events are appended.
+13. Runtime Controller issues execution authorization.
+14. Action Executor invokes the Environment Execution Port.
+15. Environment Verifier evaluates the observed outcome.
+16. Runtime Controller determines lifecycle disposition and returns a structured result to the Agent.
+
+The complete frozen architecture includes additional failure, recovery and reconciliation paths. 
+The sequence above is a summary of the normal request-processing path, not a replacement for the full architecture.
+
+### 127.3 Request validation versus mutable preconditions
+
+The assistant explained the distinction between two Environment Validator operations.
+
+`validateRequest()` validates immutable request information:
+
+- Request structure.
+- Action payload type.
+- Required identifiers and parameters.
+- Expected-outcome type.
+- Action and expected-outcome compatibility.
+- Production of validated action and expected-outcome representations.
+- Production of the narrow policy context.
+
+`checkPreconditions()` inspects mutable simulator state at the later request-processing stage:
+
+- Inventory availability.
+- Source-location stock.
+- Destination occupancy.
+- Location capacity.
+- Other current-state conditions required to determine whether the validated action can presently be fulfilled.
+
+Mutable preconditions must occur after restriction assessment and Admission Control, but before Operation creation and registration.
+
+The validator does not mutate the environment, create an Operation or authorize execution.
+
+### 127.4 Common contracts and environment-specific types
+
+The assistant explained why generic Runtime policy code should not depend on Warehouse-specific action enums or payload classes.
+
+The dependency direction is:
+
+```text
+Common Runtime contracts
+        ↓
+Environment-specific implementation
+```
+
+Common base representations allow the Runtime to hold validated objects without knowing their concrete Warehouse types.
+
+The existing Action Validator is reused under its Environment Validator responsibility. A second duplicate validator is not introduced.
+
+### 127.5 Restriction assessment before Admission Control
+
+The assistant clarified that a blocking restriction must be assessed before Admission Control.
+
+If a blocking restriction exists:
+
+- Runtime returns `HOLD`.
+- Admission Control is not invoked.
+- No Operation is created or registered.
+
+Admission Control is only reached when restriction assessment permits the request to proceed.
+
+### 127.6 Admission Control result semantics
+
+The assistant reviewed the distinction between individual policy outcomes and aggregate results.
+
+Individual policy outcomes:
+
+- `PASS`
+- `REJECT`
+- `HOLD`
+- `ERROR`
+
+Aggregate admission decisions:
+
+- `ACCEPT`
+- `REJECT`
+- `HOLD`
+
+Aggregate evaluation status indicates whether evaluation completed reliably.
+
+The aggregator preserves individual results, reasons and error information. 
+The aggregate decision and evaluation status are separate because a definitive rejection can coexist with an evaluation error.
+
+### 127.7 Aggregation precedence
+
+The accepted aggregation precedence was reviewed:
+
+1. Any `REJECT` produces aggregate decision `REJECT`.
+2. If `REJECT` and `ERROR` coexist, the decision remains `REJECT`, while evaluation status is `ERROR`.
+3. If there is no `REJECT` but at least one `ERROR`, evaluation status is `ERROR` and no reliable aggregate decision is produced.
+4. If there is no `REJECT` or `ERROR`, but at least one `HOLD`, the aggregate decision is `HOLD`.
+5. If all required policy results are `PASS`, the aggregate decision is `ACCEPT`.
+6. An empty policy-result collection must not produce `ACCEPT`.
+7. An invalid or unknown `PolicyOutcome` value must be treated fail-safely as an evaluation error.
+
+The aggregator moves the input policy-result vector into the aggregate result and preserves the individual policy results, including reason codes and error messages.
+
+### 127.8 Compile-time checks versus behavioral tests
+
+The assistant explained that compile-time checks are appropriate when they protect a public interface or type-level invariant.
+
+The aggregator signature check verifies that the function retains its intended signature:
+
+```cpp
+AggregateAdmissionResult aggregatePolicyResults(
+    std::vector<PolicyResult> policy_results);
+```
+
+It does not verify the runtime aggregation algorithm.
+
+Behavioral tests remain deferred until the agreed project-wide behavioral-testing phase.
+
+### 127.9 Policy input and authority restrictions
+
+The assistant explained that an admission policy should receive only:
+
+- The `ActionIntent` being evaluated, as read-only input.
+- The defined read-only `PolicyContext`.
+
+The policy must not receive unrestricted access to:
+
+- Runtime Controller.
+- Operation Registry.
+- Restriction Registry.
+- Execution authorization capabilities.
+- Runtime lifecycle mutation.
+
+Runtime Controller assembles the narrow policy context.
+
+V1 uses predefined policy implementations and fixed, initialization-validated configuration. 
+Arbitrary scripts, a policy DSL and runtime configuration mutation are excluded.
+
+### 127.10 Policy configuration and deterministic order
+
+The assistant explained that configuration should preserve a deterministic order.
+
+The configuration stores entries in a vector, so the order in which policies are configured is preserved. 
+A separate order field is not required for the current representation.
+
+Policy configuration is fixed and validated during initialization. It is not intended to be mutated dynamically during operation processing.
+
+### 127.11 Structural validation versus full configuration validation
+
+The assistant distinguished the structural validator implemented during this session from the full initialization validator still required.
+
+The structural validator currently checks:
+
+- Policy ID is not blank.
+- Policy IDs are not duplicated.
+- Policy type is not blank.
+
+The complete validator still needs to check:
+
+- Empty policy-set handling.
+- Supported predefined policy types.
+- Policy-specific parameter validity.
+- Any remaining configuration invariants required by the frozen baseline.
+
+The structural validator must not be described as the complete Admission Control configuration validator.
+
+### 127.12 Source inspection and namespace correction
+
+The assistant initially proposed a validator interface using `runtime::common::ActionIntent`.
+
+The compiler showed that the existing `ActionIntent` was declared in namespace `runtime`, not `runtime::common`.
+
+The assistant corrected the interface to use:
+
+```cpp
+runtime::ActionIntent
+```
+
+The existing type was not to be moved or renamed merely to accommodate the incorrect interface proposal.
+
+The assistant also explained that the header's directory path does not determine its C++ namespace; the namespace declaration inside the header does.
+
+### 127.13 Warehouse validated-wrapper construction
+
+The assistant explained why the Warehouse-specific validated wrappers use controlled construction.
+
+Their constructors are private and accessible to `WarehouseEnvironmentValidator` through friendship.
+
+Using `std::make_shared` would fail because the constructor invocation occurs inside the standard library implementation, 
+which does not inherit the validator's friendship.
+
+The implementation therefore uses controlled direct construction when creating the validated wrappers.
+
+### 127.14 Identifier and parameter validation
+
+The assistant reviewed the Warehouse request-validation logic for each action type.
+
+The validation checks action/payload compatibility, expected-outcome compatibility, required identifiers, quantity constraints and action-specific relationships.
+
+Examples of stable action identifiers discussed were:
+
+- `warehouse.inspect_inventory`
+- `warehouse.receive_stock`
+- `warehouse.pick_stock`
+- `warehouse.transfer_stock`
+
+These are environment-neutral string identifiers exposed through the common `ActionTypeId`, not Warehouse enum values passed directly to generic Admission Control.
+
+The assistant also made explicit that reason-code strings and stable action-ID naming were implementation conventions proposed for the current source. 
+They should be aligned with any existing project-wide registry if one is present.
+
+### 127.15 Mutable capacity checks and unsigned arithmetic
+
+The assistant explained the need to avoid unsigned arithmetic underflow when checking location capacity.
+
+Before calculating remaining capacity as:
+
+```cpp
+capacity - occupancy
+```
+
+the implementation must establish that:
+
+```cpp
+occupancy <= capacity
+```
+
+Otherwise, unsigned subtraction can wrap around and produce a very large value, potentially making an invalid capacity condition appear to pass.
+
+The simulator validates its initial state, including aggregate occupancy constraints, during initialization. This is distinct from rejecting an Agent request.
+
+### 127.16 Journal and collaboration correction
+
+The assistant acknowledged that the previous journal draft did not adequately preserve the full context and substantive discussion from the transcript.
+
+The current entry was therefore reconstructed using:
+
+- The 23 November transcript.
+- The existing journal's numbered daily-record format.
+- The current conversation's additional corrections and requirements.
+
+The journal is a structured technical record, not a raw transcript. However, all substantive work, learning, corrections, implementation details, 
+evidence and next steps must be represented.
+
+## 128. Human decisions, corrections and clarifications
+
+### 128.1 Design baseline
+
+The v0.2 design baseline remains frozen.
+
+No material design change was approved during this session.
+
+Implementation should follow the four authoritative v0.2 documents. Any genuine design defect or gap must be raised explicitly and 
+resolved through the project's change-control approach.
+
+### 128.2 Existing request model
+
+The existing `ActionIntent` remains in namespace `runtime`.
+
+The incorrect `runtime::common::ActionIntent` reference was corrected. The existing type was not moved or renamed to fit the erroneous proposal.
+
+### 128.3 Environment Validator
+
+The existing Action Validator is reused as the Environment Validator.
+
+The two-phase validation contract remains:
+
+- `validateRequest()` for immutable request validation and validated representations.
+- `checkPreconditions()` for mutable simulator-state checks at the required later stage.
+
+The validator does not authorize execution.
+
+### 128.4 Restriction and admission ordering
+
+Restriction assessment occurs before Admission Control.
+
+A blocking restriction returns `HOLD` and skips Admission Control.
+
+Rejected, held or errored admission results do not create a registered Operation.
+
+### 128.5 Policy authority boundary
+
+Admission policies receive read-only request and context inputs.
+
+They do not receive unrestricted Runtime Controller or Registry access and cannot independently authorize execution.
+
+V1 policy configuration is predefined, deterministic and fixed after initialization.
+
+### 128.6 Testing strategy
+
+Behavioral testing remains deferred until the project-wide behavioral-testing phase.
+
+Compile-time checks may be added where they protect interfaces or type-level invariants.
+
+The aggregator signature check was accepted as a compile-time guard, not as a behavioral test.
+
+### 128.7 Agent Action Processing completion
+
+The human corrected the assistant's premature suggestion that Agent Action Processing was complete.
+
+The aggregator's successful build is a component checkpoint only.
+
+Agent Action Processing remains incomplete and must be developed as an integrated subsystem, including Runtime Controller's action-processing path.
+
+### 128.8 Runtime Controller implementation approach
+
+Runtime Controller is part of Agent Action Processing.
+
+It must be implemented incrementally as dependencies become available, rather than postponed entirely until after the subsystem is completed.
+
+Runtime Controller remains the sole execution and lifecycle authority.
+
+### 128.9 Recovery & Reconciliation boundary
+
+The human clarified that Recovery & Reconciliation is a separate subsystem.
+
+It is not part of the Agent Action Processing implementation scope, even though Runtime Controller coordinates across both subsystems.
+
+### 128.10 Event Logger and Event Append Cooldown Controller sequence
+
+The human explicitly confirmed that Event Logger has not been started.
+
+Event Logger and Event Append Cooldown Controller will begin only after Agent Action Processing is completed.
+
+The previously suggested immediate transition to Event Logger after the aggregator build was incorrect and is superseded by this clarification.
+
+### 128.11 Journal completeness
+
+The human required a new journal entry that includes the substantive context and learning from the full 23 November transcript 
+and the subsequent discussion in this chat through the current response cutoff.
+
+The previous compressed draft is not treated as the final record.
+
+## 129. Joint engineering outcomes
+
+### 129.1 Agent Action Processing boundary
+
+The normal Agent Action Processing path was re-established as:
+
+```text
+Agent
+  ↓
+ActionIntent
+  ↓
+Runtime Controller — envelope checks
+  ↓
+Environment Validator — validateRequest()
+  ↓
+Restriction Assessment
+  ├── Blocking restriction → HOLD
+  │                         Admission Control skipped
+  │
+  └── No blocking restriction
+          ↓
+      Admission Control
+          ↓
+      Runtime validates/enforces result
+          ↓
+      Mutable Preconditions
+          ↓
+      OperationFactory
+          ↓
+      OperationRegistry
+          ↓
+      ExecutionAttempt
+          ↓
+      Required Event Append Barrier
+          ↓
+      Runtime-issued execution authorization
+          ↓
+      Action Executor
+          ↓
+      Environment Execution Port
+          ↓
+      Environment Verifier
+          ↓
+      Runtime Controller disposition
+          ↓
+      Structured result to Agent
+```
+
+This is the normal processing path. Failure, uncertainty, recovery and reconciliation remain governed by the complete frozen architecture.
+
+### 129.2 Warehouse validation implementation
+
+The Warehouse validation work progressed through the common contracts and environment-specific implementation.
+
+The work includes:
+
+- Common action-type identifier.
+- Common policy context.
+- Common validated-action and validated-expected-outcome contracts.
+- Warehouse-specific validated wrappers.
+- Environment Validator interface.
+- Warehouse Environment Validator declaration and implementation.
+- Request validation.
+- Action/expected-outcome compatibility.
+- Mutable simulator preconditions.
+
+The implementation preserves the distinction between request validity and current-state eligibility.
+
+### 129.3 Admission Control result aggregation
+
+The following work was completed and compilation-verified:
+
+- Policy outcome enum.
+- Admission decision enum.
+- Admission evaluation status enum.
+- Policy result structure.
+- Aggregate admission result structure.
+- Policy-result aggregator interface.
+- Aggregation implementation.
+- Fail-safe handling for an unknown policy outcome.
+- Compile-time signature check.
+- CMake integration of the aggregator and signature check.
+
+### 129.4 Admission Policy interface
+
+The following interface boundary was implemented:
+
+- `AdmissionPolicy` is an abstract policy interface.
+- Its `evaluate()` operation accepts a read-only `ActionIntent`.
+- It accepts a read-only common `PolicyContext`.
+- It returns a `PolicyResult`.
+- Policy evaluation does not grant Runtime authority.
+
+The interface uses the existing project types and namespace conventions.
+
+### 129.5 Policy configuration representation
+
+The following configuration representation was implemented:
+
+- `PolicyConfigurationEntry`
+  - `policy_id`
+  - `policy_type`
+  - `parameters`
+- `PolicyConfiguration`
+  - Owns a vector of configuration entries.
+  - Preserves the configured entry order.
+  - Exposes the entries through a const getter.
+
+The parameter representation is a string-to-string map. Policy-specific interpretation and validation remain part of the full configuration-validation work.
+
+### 129.6 Structural configuration validator
+
+The structural validator was implemented and integrated into the current build.
+
+It checks:
+
+- Blank policy IDs.
+- Duplicate policy IDs.
+- Blank policy types.
+
+The `isBlank()` helper uses `std::isspace()` with conversion to `unsigned char`, avoiding undefined behaviour when a signed `char` contains a negative value.
+
+The structural validator returns a validation result containing status and issues.
+
+It intentionally does not yet validate the complete supported policy catalogue or policy-specific parameter schemas.
+
+### 129.7 Incremental Runtime Controller implementation
+
+The subsystem approach was clarified:
+
+Runtime Controller is not a separate subsystem to be left entirely until the end. 
+Its action-processing path will be developed incrementally alongside the components it coordinates.
+
+The complete request-to-execution flow cannot be claimed integrated until the required pre-execution 
+append barrier and shared append gateway are subsequently implemented and connected.
+
+### 129.8 Recovery & Reconciliation
+
+Recovery & Reconciliation remains a separate subsystem.
+
+Runtime Controller will coordinate it, but its policy, reconciliation and recovery implementation work will be recorded under 
+the separate subsystem rather than incorrectly included in Agent Action Processing.
+
+### 129.9 Event Logger sequence
+
+Event Logger and Event Append Cooldown Controller remain unstarted and deferred.
+
+Their implementation begins only after Agent Action Processing is completed.
+
+### 129.10 Journal reconstruction
+
+A new comprehensive Part XVII entry has been prepared using the established daily-record format.
+
+It includes the substantive transcript context, today's technical learning, code and interface work, build evidence, human corrections, 
+sequencing decisions, open issues and the next checkpoint.
+
+This entry is prepared for the human contributor to copy and append locally. No direct modification of the uploaded journal or Git repository is claimed.
+
+## 130. Technical concepts and learning
+
+### 130.1 A subsystem is not a single component
+
+Agent Action Processing is a pipeline with multiple components and authority boundaries.
+
+A compiled component does not prove that the entire subsystem is implemented or integrated.
+
+Completion must be assessed against the frozen architecture and its required end-to-end responsibilities.
+
+### 130.2 Runtime authority versus component responsibility
+
+Runtime Controller coordinates and authorizes.
+
+Environment Validator validates.
+
+Restriction Registry manages restrictions.
+
+Admission Control evaluates policies.
+
+OperationFactory creates Operations.
+
+OperationRegistry manages registered Operations.
+
+Action Executor coordinates execution.
+
+Environment Execution Port interacts with the environment.
+
+Environment Verifier evaluates observed outcomes.
+
+These responsibilities must remain distinct.
+
+### 130.3 Immutable validation and mutable preconditions
+
+Immutable request validation can be performed without inspecting changing environment state.
+
+Mutable preconditions must be evaluated at the appropriate point in the processing sequence, after restriction assessment and admission, but before registration.
+
+This separation prevents request validation from being confused with execution eligibility.
+
+### 130.4 Generic contracts and concrete environment types
+
+Generic Runtime components should depend on common contracts.
+
+Environment-specific implementations may inspect concrete action payloads and expected outcomes, then produce validated common representations.
+
+This preserves dependency direction and prevents generic policy code from becoming coupled to Warehouse-specific types.
+
+### 130.5 Read-only policy interfaces
+
+A policy should receive the minimum information necessary to evaluate a request.
+
+Read-only references prevent ordinary mutation through the policy interface, while the narrow context prevents policies 
+from obtaining unrestricted Runtime or Registry authority.
+
+### 130.6 Admission decision versus evaluation status
+
+An admission decision describes the result of policy evaluation.
+
+Evaluation status describes whether the evaluation completed reliably.
+
+A rejection can remain definitive even if another policy encountered an error. Conversely, an error without a rejection must not be converted into acceptance.
+
+### 130.7 Fail-safe enum handling
+
+Although an `enum class` defines a set of named enumerators, C++ code can still construct an invalid underlying value through an explicit cast.
+
+A switch that handles only the declared enumerators can therefore be insufficient for fail-safe logic.
+
+An explicit default branch prevents an unknown policy outcome from silently producing `ACCEPT`.
+
+### 130.8 Compile-time interface protection
+
+A compile-time signature check can protect the intended function contract against accidental changes.
+
+It does not prove the function's runtime behaviour.
+
+The distinction between compile-time validation and behavioral testing is important to the project's staged verification strategy.
+
+### 130.9 C++ namespaces and header paths
+
+A header's filesystem location does not determine the namespace of the types it declares.
+
+The compiler error involving `ActionIntent` demonstrated the importance of checking the actual namespace declaration before writing dependent interfaces.
+
+### 130.10 Private constructors and friendship
+
+Private constructors can enforce that validated objects are created only by the designated validator.
+
+Friendship grants access to the named class, not to arbitrary library machinery invoked by that class.
+
+This explains why `std::make_shared` can fail to construct a type with a private constructor even when the calling validator is a friend.
+
+### 130.11 Unsigned arithmetic and capacity checks
+
+Unsigned subtraction can wrap when the subtrahend exceeds the minuend.
+
+A capacity check must establish that occupancy does not exceed capacity before calculating remaining capacity.
+
+This is a general systems-programming lesson: arithmetic invariants must be checked before performing operations that rely on them.
+
+### 130.12 Structural validation versus semantic validation
+
+A structural configuration validator can establish that identifiers and basic fields are well formed.
+
+It cannot establish that a policy type is supported or that its parameters satisfy the policy's semantic requirements.
+
+The full initialization validator must perform those additional checks.
+
+### 130.13 Engineering collaboration and evidence
+
+The session reinforced the value of:
+
+- Inspecting actual source before proposing interfaces.
+- Using compiler diagnostics to correct concrete mismatches.
+- Preserving the project's agreed testing strategy.
+- Recording human corrections and assistant mistakes.
+- Distinguishing proposals from accepted decisions.
+- Distinguishing code review from compilation.
+- Distinguishing component completion from subsystem integration.
+- Maintaining a structured engineering journal that captures the reasoning behind the implementation.
+
+## 131. Design decisions and rationale
+
+### 131.1 No change to the frozen v0.2 baseline
+
+The session continued implementation under the accepted v0.2 design.
+
+No material change to the frozen baseline was approved.
+
+### 131.2 Reuse the existing ActionIntent
+
+The existing `runtime::ActionIntent` remains the request type.
+
+No duplicate or relocated ActionIntent was introduced.
+
+### 131.3 Reuse the existing Action Validator
+
+The existing Action Validator is used as the Environment Validator under the environment-specific responsibility.
+
+No second validator is introduced.
+
+### 131.4 Two-phase validation
+
+`validateRequest()` handles immutable request validation.
+
+`checkPreconditions()` handles mutable simulator state at the required later stage.
+
+This preserves the frozen request-processing order.
+
+### 131.5 Restriction assessment precedes admission
+
+A blocking restriction causes `HOLD` and skips Admission Control.
+
+This prevents policy evaluation from being treated as a substitute for the restriction gate.
+
+### 131.6 Read-only policy inputs
+
+Policies receive read-only `ActionIntent` and `PolicyContext`.
+
+They do not receive unrestricted Runtime Controller or Registry access.
+
+This preserves the authority boundary.
+
+### 131.7 Deterministic policy configuration
+
+Configuration entries are stored in a vector, preserving configured order.
+
+V1 policy configuration is fixed and initialization-validated.
+
+### 131.8 Structural validator scope
+
+The structural validator checks blank IDs, duplicate IDs and blank policy types.
+
+It does not claim to implement full configuration validation.
+
+### 131.9 Behavioral tests remain deferred
+
+The current phase uses compilation and compile-time interface checks.
+
+Behavioral tests are reserved for the planned project-wide testing phase.
+
+### 131.10 Runtime Controller is developed incrementally
+
+Runtime Controller's action-processing coordination belongs within Agent Action Processing.
+
+It will be developed as dependencies become available rather than deferred as a wholly separate final implementation phase.
+
+### 131.11 Recovery & Reconciliation is separate
+
+Recovery & Reconciliation remains a separate subsystem.
+
+Runtime Controller coordinates it across subsystem boundaries.
+
+### 131.12 Event Logger is deferred
+
+Event Logger and Event Append Cooldown Controller begin only after Agent Action Processing is completed.
+
+This is the latest explicit human-approved sequence and supersedes earlier assistant suggestions.
+
+### 131.13 No premature completion claim
+
+Successful compilation of the current components is not evidence that Admission Control or Agent Action Processing is complete.
+
+The project status must remain component-specific and evidence-based.
+
+## 132. Code / structures / interfaces discussed or implemented
+
+### 132.1 Common and environment validation
+
+The session continued work on the following common contracts and environment-specific implementation:
+
+- `ActionTypeId`
+- `PolicyContext`
+- `ValidatedAction`
+- `ValidatedExpectedOutcome`
+- `RequestValidationResult`
+- `PreconditionsCheckResult`
+- `EnvironmentValidator`
+- `WarehouseValidatedAction`
+- `WarehouseValidatedExpectedOutcome`
+- `WarehouseEnvironmentValidator`
+- `WarehouseSimulator`
+
+### 132.2 Warehouse Environment Validator
+
+The implementation includes:
+
+- `WarehouseEnvironmentValidator::validateRequest()`
+- `WarehouseEnvironmentValidator::checkPreconditions()`
+
+The request-validation path checks the common request envelope, concrete Warehouse payloads, action-specific parameters and expected-outcome compatibility.
+
+The mutable-precondition path checks the simulator state without mutating it or creating an Operation.
+
+### 132.3 Admission Control result types
+
+The current Admission Control result model includes:
+
+- `PolicyOutcome`
+- `AdmissionDecision`
+- `AdmissionEvaluationStatus`
+- `PolicyResult`
+- `AggregateAdmissionResult`
+
+The result structures preserve individual policy outcomes and aggregate decision/evaluation status separately.
+
+### 132.4 Policy-result aggregator
+
+The current aggregator includes:
+
+- `aggregatePolicyResults()`
+- Aggregation precedence.
+- Preservation of individual results.
+- Aggregate reason codes.
+- Fail-safe handling for invalid policy outcome values.
+- Empty-result fail-safe behaviour.
+
+### 132.5 Compile-time aggregator signature check
+
+The following compile-time check was added and registered in CMake:
+
+`tests/admission_control/policy_result_aggregator_signature_test.cpp`
+
+It protects the public function signature.
+
+### 132.6 Admission Policy interface
+
+The following interface was implemented:
+
+`include/runtime/admission_control/admission_policy.hpp`
+
+The interface defines a read-only evaluation contract using the existing `ActionIntent` and common `PolicyContext`.
+
+### 132.7 Policy configuration
+
+The following configuration types were implemented:
+
+`include/runtime/admission_control/policy_configuration.hpp`
+
+- `PolicyConfigurationEntry`
+- `PolicyConfiguration`
+
+The configuration stores policy identity, policy type, parameters and deterministic configured order.
+
+### 132.8 Structural configuration validation
+
+The following configuration-validation result and validator types were implemented:
+
+- `PolicyConfigurationValidationResult`
+- `PolicyConfigurationIssue`
+- `PolicyConfigurationStructuralValidator`
+
+The structural validator source is:
+
+`src/admission_control/policy_configuration_structural_validator.cpp`
+
+The validator checks blank policy IDs, duplicate policy IDs and blank policy types.
+
+### 132.9 CMake integration
+
+The current CMake configuration includes the relevant Admission Control implementation sources and compile-time checks.
+
+The latest reported build succeeded after the structural validator work.
+
+### 132.10 Source review observations
+
+The following review observations were recorded:
+
+- The Warehouse validator's identifier helper and simulator identifier validation should use consistent rules.
+- A mismatch was identified where mixed whitespace could be treated differently by the validator and simulator.
+- The validator and simulator should reject the same invalid identifier cases without changing the frozen design.
+- Duplicate includes in the Warehouse Environment Validator header were identified as a possible cleanup item.
+- The full Admission Control configuration validator remains incomplete.
+- The supported V1 policy catalogue and policy-specific parameter schemas remain to be established from the frozen design and current project references.
+
+These are implementation review items, not approved changes to the architecture.
+
+## 133. Review, build and test evidence
+
+| Artefact / activity | Status at the current response cutoff on 23 November 2026 |
+|---|---|
+| Frozen v0.2 design baseline | Remains authoritative |
+| Agent Action Processing boundary | Reviewed and clarified |
+| Runtime Controller placement | Clarified as incremental within Agent Action Processing |
+| Recovery & Reconciliation boundary | Clarified as a separate subsystem |
+| Warehouse request payloads and expected-outcome types | Previously compiled; build evidence recorded in transcript |
+| Common validated contracts | Implemented and compile-verified as recorded |
+| Warehouse validated wrappers | Implemented and compile-verified as recorded |
+| Warehouse Environment Validator declaration | Compiled successfully |
+| Warehouse request validation implementation | Implemented and compiled successfully |
+| Warehouse mutable precondition checks | Implemented and compiled successfully |
+| Warehouse Simulator state/query model | Implemented and compiled successfully |
+| Admission result structures | Implemented |
+| Policy-result aggregator | Implemented and compiled successfully |
+| Aggregator CMake integration | Confirmed |
+| Aggregator compile-time signature check | Implemented and compiled successfully |
+| Admission Policy interface | Implemented |
+| Policy configuration representation | Implemented |
+| Policy structural validator | Implemented and compiled successfully |
+| Full Admission Control configuration validation | Not complete |
+| Full Admission Controller / policy execution | Not complete |
+| Admission Control behavioral tests | Deferred |
+| Full Agent Action Processing integration | Not complete |
+| Runtime Controller as complete coordinating authority | Not implemented |
+| Event Logger | Not started |
+| Event Append Cooldown Controller | Not started |
+| Recovery & Reconciliation subsystem | Separate subsystem; implementation remains pending |
+| Full end-to-end action processing | Not demonstrated |
+| Git commit/push for 23 November work | Not performed; human explicitly intends to push after substantial Agent Action Processing progress |
+
+### 133.1 Build evidence
+
+The transcript records successful builds at several checkpoints, including:
+
+- Warehouse payload and compile-time contract checks.
+- Environment Validator interface and compile-time contract.
+- Warehouse validated representations.
+- Warehouse request-validation implementation.
+- Warehouse mutable precondition implementation.
+- Admission result structures and aggregator.
+- Aggregator signature check.
+- Admission Policy and configuration implementation.
+- Structural policy configuration validator.
+
+The latest reported build after the structural validator was successful.
+
+### 133.2 Testing evidence
+
+No behavioral test suite was executed during this session.
+
+Compile-time checks and build verification were used as appropriate for the current implementation stage.
+
+A successful build establishes compilation and linking of the included targets. 
+It does not establish runtime correctness, full subsystem integration or end-to-end acceptance.
+
+## 134. Open issues and risks
+
+1. Admission Control remains incomplete.
+2. The full policy configuration validator still needs to check the empty-policy-set rule, supported policy types and policy-specific parameter validity.
+3. The supported V1 policy catalogue and parameter schemas must be grounded in the frozen design and current project references.
+4. The full Admission Controller and configured policy execution mechanism remain to be implemented.
+5. The main admission evaluation operation must connect policy execution to the aggregator and return the structured aggregate result.
+6. Safe handling of policy evaluation errors must preserve the distinction between aggregate decision and evaluation status.
+7. The exact safe-stop/continuation behaviour after policy REJECT or ERROR must not be silently invented if it is not settled in the authoritative documents.
+8. Warehouse validator and simulator identifier validation should be aligned where the mixed-whitespace discrepancy was identified.
+9. Duplicate includes in the Warehouse Environment Validator header may require cleanup.
+10. Mutable preconditions must remain separate from immutable request validation.
+11. Capacity calculations must preserve the occupancy/capacity invariant before unsigned subtraction.
+12. Action processing must not create or register an Operation after a blocking restriction or non-accepted admission result.
+13. ValidatedAction must not be treated as execution authorization.
+14. Runtime Controller must remain the sole authority for execution authorization and lifecycle coordination.
+15. Runtime Controller action-processing work must be developed incrementally within Agent Action Processing.
+16. Recovery & Reconciliation must remain a separate subsystem, even though Runtime Controller coordinates it.
+17. Event Logger and Event Append Cooldown Controller remain unstarted and must not begin before Agent Action Processing completion.
+18. The pre-execution event append barrier is required by the frozen architecture. Full request-to-execution integration cannot be claimed until the append 
+   gateway and barrier are implemented and connected.
+19. Existing provisional event interfaces in Operation Registry and Restriction Registry will require review when the shared append gateway is built.
+20. Behavioral and end-to-end testing remain deferred.
+21. No Git push for 23 November work is claimed.
+22. The previous journal draft was incomplete. This Part XVII entry is the corrected reconstruction and should replace that draft as the intended append-ready record.
+
+## 135. Next session checkpoint
+
+**Current project position:**
+
+Project 1 — Reliable Agent Runtime and Recovery Engine  
+Block 2.2 / Agent Action Processing  
+Admission Control implementation in progress.
+
+The latest build after the structural policy configuration validator was reported successful.
+
+### Immediate next task
+
+Continue Admission Control from the current source state.
+
+The next work should:
+
+1. Inspect the current Admission Control tree and source to avoid duplicating implemented types.
+2. Continue the full policy configuration validation design and implementation.
+3. Establish the supported predefined policy types and their parameter schemas from the authoritative project references.
+4. Complete the policy factory/instantiation mechanism.
+5. Implement configured policy execution in deterministic order.
+6. Preserve each policy's result, identity, reason and error information.
+7. Implement the main admission evaluation operation.
+8. Connect policy execution to `aggregatePolicyResults()`.
+9. Preserve the established aggregation precedence and fail-safe behaviour.
+10. Continue using compile-time checks where they protect important public contracts.
+11. Do not add behavioral tests before the agreed project-wide testing phase.
+
+### Remaining Agent Action Processing work
+
+After Admission Control, continue the remaining Agent Action Processing components and Runtime Controller coordination incrementally:
+
+- Action Executor.
+- Environment Execution Port integration.
+- Environment Verifier.
+- Operation and attempt coordination.
+- Runtime Controller request-processing path.
+- Execution authorization and result handling.
+- Required pre-execution event append boundary, with the shared append gateway integrated when available.
+
+The completion gate must be assessed against the frozen architecture. A collection of individually compiled components is not 
+sufficient to claim complete subsystem integration.
+
+### Separate subsystem
+
+Recovery & Reconciliation remains a separate subsystem. Its implementation and Runtime Controller coordination must be planned and recorded under that boundary.
+
+### Deferred components
+
+Only after Agent Action Processing is completed should implementation begin on:
+
+**Event Logger and Event Append Cooldown Controller**
+
+Their finalized append contract will be used to review and integrate the provisional event interfaces in Operation Registry and Restriction Registry.
+
+### Git and journal checkpoint
+
+The human contributor intends to push the code after substantial Agent Action Processing progress, ideally after Admission Control is complete.
+
+This journal entry is prepared for local append to `Engineering-Collaboration-Journal.md`. No Git commit or push is claimed.
+
+**End-of-session status — 23 November 2026, current response cutoff:**
+
+- Frozen v0.2 design baseline: unchanged.
+- Agent Action Processing: in progress; not complete.
+- Warehouse Environment Validator: implemented and compile-verified to the current checkpoint.
+- Admission Control result structures and aggregator: implemented and compile-verified.
+- Admission Policy interface: implemented.
+- Policy configuration representation: implemented.
+- Policy structural validator: implemented and latest build successful.
+- Full Admission Control: incomplete.
+- Runtime Controller action-processing integration: incomplete.
+- Recovery & Reconciliation: separate subsystem.
+- Event Logger and Event Append Cooldown Controller: not started; deferred.
+- Behavioral testing: deferred.
+- Git push: not performed for today's work.
+
+The 23 November session advanced the implementation from environment validation and Admission Control result aggregation into the policy interface and 
+configuration-validation layer. The next milestone is to complete Admission Control while preserving the frozen authority boundaries, 
+implementation sequence and evidence-based status reporting.
+
+---
+
+# Part XVIII — Daily Engineering Record — 2026-11-24
+
+## 136. Session objectives
+
+- Continue Project 1 — Reliable Agent Runtime and Recovery Engine from the current Agent Action Processing checkpoint.
+- Complete the current Admission Control implementation and record its build evidence.
+- Confirm whether Admission Control was designed from a generic runtime perspective rather than being coupled to the Warehouse environment.
+- Clarify the project's environment scope: the runtime is intended to operate with simulated environments generally, not only the Warehouse simulator.
+- Establish the correct generic design perspective for the Action Executor, Environment Execution Port and Environment Verifier.
+- Review the current Warehouse Simulator source to understand its state ownership and execution capabilities without 
+  allowing its implementation to dictate the generic runtime architecture.
+- Preserve the frozen v0.2 design baseline and the established design-first, implementation-incremental engineering workflow.
+- Prepare a journal entry following the existing Engineering-Collaboration-Journal format for local review and append.
+
+## 137. Human → AI: questions, requirements and challenges
+
+### 137.1 Admission Control completion and generic design
+
+The human contributor confirmed that the Admission Control implementation had just been completed and asked whether it had been 
+developed primarily from a generic perspective.
+
+The question was intended to verify that the recently implemented component was aligned with the project's broader runtime 
+scope rather than being designed specifically around Warehouse actions.
+
+### 137.2 Clarification of the runtime's environment scope
+
+The human clarified that Warehouse is a simulated environment and is not the only environment for which the runtime is intended to work.
+
+The runtime's components must be generic enough to fit simulated environments generally, or at least remain within the project's intended 
+scope of supporting different simulated environments.
+
+The human explicitly emphasized that the Action Executor, Environment Verifier and Environment Execution Port must be designed and 
+discussed from this generic perspective.
+
+This clarification corrected the risk of allowing the first concrete environment implementation to determine the architecture of the reusable runtime.
+
+### 137.3 Request to review the current simulator source
+
+The human supplied the output of `bash temp2.sh` containing:
+
+- `include/runtime/simulated_environment/warehouse_simulator.hpp`
+- `src/simulated_environment/warehouse_simulator.cpp`
+
+The purpose was to inspect the current simulator implementation and understand its state ownership and available operations before defining the execution boundary.
+
+## 138. AI → Human: analysis, explanations and alternatives
+
+### 138.1 Admission Control is generic
+
+The Admission Control implementation was reviewed as a generic runtime component.
+
+Its common mechanisms include:
+
+- `AdmissionController`
+- `AdmissionPolicy`
+- `PolicyConfiguration`
+- `PolicyFactory`
+- `PolicyResult`
+- `AggregateAdmissionResult`
+- `PolicyResultAggregator`
+- Common `ActionTypeId`
+- Common `PolicyContext`
+
+The Admission Controller evaluates configured policies using common request and context abstractions. It does not need to understand Warehouse inventory, 
+location capacity or Warehouse-specific payload semantics.
+
+The policy mechanism is generic, while individual policy configuration may contain environment-specific action identifiers.
+
+For example, an allowlist policy may contain an action identifier such as `warehouse.receive_stock`. 
+The policy does not need to understand the meaning of that action; it evaluates whether the identifier is permitted.
+
+This is an acceptable separation between generic policy infrastructure and environment-specific configuration.
+
+### 138.2 Generic runtime and environment-specific adapters
+
+The runtime architecture was clarified as having two distinct layers.
+
+**Generic runtime components:**
+
+- Runtime Controller
+- Admission Controller and common admission-policy contracts
+- Action Executor
+- Environment Execution Port interface
+- Environment Verifier interface
+- Common execution-result and verification-result models
+- Authorization, lifecycle and execution-hold coordination
+
+**Environment-specific implementations:**
+
+- Warehouse action interpretation
+- Warehouse execution adapter
+- Warehouse outcome verification
+- Warehouse-specific payload and expected-outcome types
+- Warehouse state mutation and observation
+- Equivalent adapters for other supported simulated environments
+
+The generic runtime must not depend on Warehouse-specific action types, payload classes, outcome classes or internal state representation.
+
+### 138.3 Action Executor as a generic coordinator
+
+The Action Executor should coordinate execution rather than implement environment-specific actions.
+
+Its generic responsibilities are expected to include:
+
+- Receiving the relevant validated action and Runtime-issued execution authorization.
+- Coordinating the execution request through the Environment Execution Port.
+- Receiving and interpreting the generic execution result.
+- Returning structured execution information to Runtime Controller.
+
+The generic Action Executor must not directly cast common validated actions to Warehouse-specific types or contain Warehouse action-switching logic.
+
+Environment-specific interpretation belongs behind the environment execution contract.
+
+### 138.4 Environment Execution Port as a generic boundary
+
+The Environment Execution Port represents the runtime's generic capability to request execution from a simulated environment.
+
+The port's contract must not require Warehouse-specific types.
+
+The environment-specific implementation is responsible for interpreting its own validated action representation and invoking the corresponding environment behavior.
+
+The port must report the execution information available from the environment. 
+It must not claim that the expected outcome was achieved merely because an execution call returned successfully.
+
+### 138.5 Environment Verifier as a generic contract
+
+The Environment Verifier must also remain generic at the runtime boundary.
+
+The generic verification contract should determine whether the observed environment state satisfies 
+the expected outcome without embedding any particular environment's state representation.
+
+A Warehouse-specific verifier may interpret `InventoryQuantityExpectedOutcome` or `TransferExpectedOutcome`. 
+A verifier for another simulated environment may interpret its own expected-outcome types.
+
+The generic runtime should coordinate verification through the common interface rather than directly inspecting Warehouse state.
+
+### 138.6 Execution result and verification result are separate
+
+The discussion established an important distinction:
+
+**Execution success does not automatically establish outcome success.**
+
+An environment may confirm that an action executed successfully while the resulting state does not match the agent's expected outcome.
+
+Therefore, execution-result classification and verification-result classification must remain separate.
+
+Execution results concern what is known about the action's execution, including confirmed success, confirmed failure, pending execution or an unknown execution outcome.
+
+Verification results concern whether the expected outcome was observed, whether a mismatch was found, or whether verification remains pending or encountered an error.
+
+These classifications must not be collapsed into the existing `ExecutionStatus` enum without an explicit design decision.
+
+## 139. Human decisions, corrections and clarifications
+
+### 139.1 Generic runtime scope reaffirmed
+
+The human explicitly clarified that Warehouse is one simulated environment and must not be treated as the only environment supported by the runtime.
+
+The generic runtime architecture must remain independent of Warehouse-specific implementation details.
+
+### 139.2 Environment-specific implementation boundary
+
+The human's clarification established the required perspective for the next design work:
+
+- Action Executor must be generic.
+- Environment Execution Port must be generic at its interface boundary.
+- Environment Verifier must be generic at its interface boundary.
+- Warehouse-specific behaviour must be implemented behind those contracts.
+
+The Warehouse implementation will serve as a concrete adapter and demonstration of the generic interfaces, not as the architectural template that dictates their types.
+
+### 139.3 Admission Control alignment
+
+The human accepted the confirmation that Admission Control was built primarily from a generic perspective.
+
+Environment-specific action identifiers may appear in policy configuration without making the policy infrastructure environment-specific.
+
+No change to the completed Admission Control architecture was requested.
+
+### 139.4 Frozen design baseline
+
+The v0.2 design baseline remains authoritative.
+
+Today's clarification reinforces the intended generic scope and does not authorize reopening or silently changing previously frozen authority, 
+lifecycle, authorization or state-transition decisions.
+
+## 140. Joint engineering outcomes
+
+### 140.1 Admission Control completion checkpoint
+
+Admission Control was treated as completed for the current implementation milestone.
+
+The implemented controller supports initialization and configured policy evaluation. 
+Its evaluation behaviour preserves deterministic configured order and aggregates the resulting policy results.
+
+The latest implementation build was reported successful.
+
+Completion of Admission Control does not mean that Agent Action Processing as a whole is complete.
+
+### 140.2 Generic architecture established for execution and verification
+
+The following conceptual boundary was established:
+
+```text
+Runtime Controller
+        |
+        v
+Generic Action Executor
+        |
+        v
+Generic Environment Execution Port
+        |
+        v
+Environment-specific execution adapter
+        |
+        v
+Simulated Environment
+```
+
+Outcome verification is a separate path coordinated by the runtime:
+
+```text
+Execution information
+        |
+        v
+Generic Environment Verifier
+        |
+        v
+Environment-specific verifier
+        |
+        v
+Observed environment state
+        |
+        v
+Generic verification result
+```
+
+These diagrams describe the agreed architectural direction. The interfaces and result types have not yet been implemented or frozen.
+
+### 140.3 Warehouse retained as a concrete environment
+
+Warehouse remains the first concrete environment used to exercise the runtime's environment-facing contracts.
+
+Its existing validated action and expected-outcome types remain environment-specific.
+
+The generic runtime must not directly depend on those concrete types.
+
+## 141. Technical concepts and learning
+
+### 141.1 Generic mechanism versus environment-specific configuration
+
+A generic component can accept environment-specific identifiers or configuration values without becoming coupled to the environment's semantics.
+
+Admission Control demonstrates this principle: the policy mechanism operates on common action identifiers, 
+while the configured identifiers may represent actions from a particular environment.
+
+### 141.2 Execution versus verification
+
+Execution and verification answer different questions:
+
+- Execution: What happened when the action was requested?
+- Verification: Does the observed state satisfy the expected outcome?
+
+A successful execution result is not proof of a satisfied expected outcome.
+
+### 141.3 Port and adapter separation
+
+The Environment Execution Port defines the generic runtime-facing contract.
+
+An environment-specific adapter implements that contract using the environment's concrete action types and execution capabilities.
+
+This separation allows the runtime to support additional simulated environments without introducing their action logic into the generic Action Executor.
+
+### 141.4 State ownership
+
+The simulator should remain responsible for maintaining and protecting its own internal state.
+
+An environment-specific execution adapter may request controlled state-changing operations through the simulator's supported capability. 
+It should not directly manipulate the simulator's private state containers.
+
+## 142. Design decisions and rationale
+
+### 142.1 Generic execution components
+
+The Action Executor, Environment Execution Port and Environment Verifier will be designed from the generic runtime perspective.
+
+**Status:** Architectural direction clarified and accepted for the next design phase. Detailed interfaces remain to be discussed and frozen.
+
+### 142.2 Warehouse is not the runtime's architectural boundary
+
+Warehouse is a concrete simulated environment and an implementation of the environment-facing contracts.
+
+The runtime must not be designed around Warehouse-specific payloads, action enums, expected outcomes or state structures.
+
+**Rationale:** The project scope is a reusable runtime for agents operating in simulated environments, not a Warehouse-specific runtime.
+
+### 142.3 Execution and verification result models remain separate
+
+The generic execution-result model and generic verification-result model must be designed separately.
+
+**Rationale:** Execution confirmation and expected-outcome satisfaction are distinct facts. Keeping them separate preserves 
+the information needed for reliable runtime decisions and later recovery or reconciliation.
+
+### 142.4 No premature simulator mutation design
+
+The current Warehouse Simulator source was inspected, but no mutation API or execution-port contract was approved during this session.
+
+The simulator's execution capability and atomic state-changing operations require further design.
+
+**Status:** Open design work; no implementation decision recorded.
+
+## 143. Code / structures / interfaces discussed or implemented
+
+### 143.1 Admission Control
+
+The current Admission Control implementation includes:
+
+- `AdmissionController`
+- `AdmissionControllerInitializationStatus`
+- `AdmissionControllerInitializationResult`
+- Configured policy storage
+- Initialization and policy evaluation operations
+
+The controller evaluates configured policies in deterministic order, preserves policy identity and result information, 
+converts policy exceptions into error results and continues evaluation according to the approved contract.
+
+The result aggregator determines the final aggregate decision.
+
+### 143.2 Warehouse Simulator source review
+
+The current `WarehouseSimulator` declaration includes:
+
+- Registered SKU identifiers
+- Location capacities
+- Inventory quantities by SKU and location
+- Location occupancy
+
+The simulator exposes read-only queries:
+
+- `hasSku()`
+- `hasLocation()`
+- `inventoryQuantity()`
+- `locationOccupancy()`
+- `locationCapacity()`
+
+The current simulator implementation does not expose public execution or mutation operations.
+
+### 143.3 No execution implementation added
+
+No Action Executor, Environment Execution Port or Environment Verifier implementation was added during this session.
+
+No generic execution-result or verification-result model was frozen.
+
+The next implementation work remains dependent on the design and approval of these contracts.
+
+## 144. Review, build and test evidence
+
+| Artefact / activity | Status at the current response cutoff on 24 November 2026 |
+|---|---|
+| Frozen v0.2 design baseline | Remains authoritative |
+| Admission Control | Completed for the current implementation milestone |
+| Admission Controller initialization | Implemented |
+| Admission Controller policy evaluation | Implemented |
+| Deterministic policy evaluation order | Approved and implemented |
+| Continue evaluation after policy REJECT or ERROR | Approved and implemented |
+| Preserve policy identity, reasons, errors and outcomes | Approved and implemented |
+| Convert policy exceptions into ERROR results and continue | Approved and implemented |
+| Policy independence and side-effect-free contract | Approved |
+| Admission Controller build | Latest build reported successful |
+| Agent Action Processing | In progress; not complete |
+| Generic execution architecture | Discussed and clarified |
+| Action Executor interface | Not yet designed and frozen |
+| Environment Execution Port interface | Not yet designed and frozen |
+| Environment Verifier interface | Not yet designed and frozen |
+| Warehouse Simulator mutation capability | Not implemented in the inspected source |
+| Execution and verification result models | Not yet designed and frozen |
+| Recovery & Reconciliation | Separate subsystem; implementation remains pending |
+| Event Logger and Event Append Cooldown Controller | Deferred until Agent Action Processing is complete |
+| Behavioral testing | Deferred under the project testing strategy |
+| Full end-to-end action processing | Not demonstrated |
+
+### 144.1 Build evidence
+
+The current Admission Control implementation was reported to build successfully.
+
+The successful build confirms compilation and linking of the included targets. It does not establish behavioral correctness, 
+full Agent Action Processing integration or end-to-end acceptance.
+
+### 144.2 Testing evidence
+
+No behavioral or end-to-end tests were executed during this session.
+
+The project continues to follow the agreed strategy of deferring behavioral testing until the implementation is complete and the project-wide testing phase begins.
+
+## 145. Open issues and risks
+
+1. The generic execution-result model must be designed without coupling it to Warehouse action types.
+2. The Environment Execution Port contract must define its generic input and output types.
+3. The port must represent confirmed execution, pending execution and unknown execution outcomes without conflating them.
+4. The Environment Verifier contract must define generic verification results independently from execution results.
+5. The verifier must distinguish outcome satisfaction, outcome mismatch, pending verification and verification error.
+6. The generic Action Executor must not directly cast common validated types to Warehouse-specific types.
+7. The generic Action Executor must not directly mutate `WarehouseSimulator`.
+8. The Warehouse-specific execution adapter and simulator mutation capability remain to be designed.
+9. State-changing operations, particularly multi-step operations such as stock transfer, must preserve simulator state invariants.
+10. The relationship between execution confirmation, outcome verification and Runtime Controller's attempt-status updates must be defined carefully.
+11. Execution uncertainty must continue to be handled consistently with the frozen PENDING, UNKNOWN and execution-hold rules.
+12. Runtime Controller remains the sole authority for execution authorization and lifecycle coordination.
+13. Admission Control completion must not be mistaken for Agent Action Processing completion.
+14. Recovery & Reconciliation remains a separate subsystem.
+15. Event Logger and Event Append Cooldown Controller remain deferred until Agent Action Processing is completed.
+16. The required pre-execution event append barrier remains necessary for full request-to-execution integration.
+17. Behavioral and end-to-end testing remain deferred.
+
+## 146. Next session checkpoint
+
+**Current project position:**
+
+Project 1 — Reliable Agent Runtime and Recovery Engine
+Block 2.2 / Agent Action Processing
+Admission Control implementation completed for the current milestone.
+Execution and verification design is the next major area.
+
+### Immediate next task
+
+Begin the design discussion for the generic execution and verification contracts.
+
+The next work should:
+
+1. Define the generic execution-result model.
+2. Distinguish confirmed success, confirmed failure, pending execution and unknown execution outcome.
+3. Define the Environment Execution Port interface using common runtime abstractions.
+4. Define the generic verification-result model.
+5. Define the Environment Verifier interface independently of any specific simulated environment.
+6. Define the Action Executor's coordination responsibilities and authorization boundary.
+7. Review how the generic contracts will be implemented by the Warehouse-specific adapter.
+8. Inspect the current simulator and environment interfaces before proposing any mutation capability.
+9. Freeze the accepted design before implementation.
+10. Implement incrementally, review the source and compile before proceeding.
+
+### Architecture checkpoint
+
+The runtime is intended to support simulated environments generally.
+
+Warehouse is the first concrete environment, not the runtime's architectural boundary.
+
+The generic runtime components must depend on generic contracts, while environment-specific adapters interpret their own action 
+and expected-outcome types and interact with their own simulated environment.
+
+### Git and journal checkpoint
+
+The Admission Control implementation has been build-verified as reported.
+
+No Git commit or push is claimed for this session.
+
+This entry is prepared for local review and append to `Engineering-Collaboration-Journal.md`.
+
+**End-of-session status — 24 November 2026:**
+
+- Frozen v0.2 design baseline: unchanged.
+- Admission Control: completed for the current implementation milestone.
+- Admission Controller initialization and evaluation: implemented.
+- Latest Admission Control build: reported successful.
+- Generic runtime scope: reaffirmed.
+- Warehouse: retained as one concrete simulated environment.
+- Action Executor, Environment Execution Port and Environment Verifier: generic design direction clarified; detailed contracts pending.
+- Warehouse simulator mutation capability: not implemented in the inspected source.
+- Agent Action Processing: in progress; not complete.
+- Recovery & Reconciliation: separate subsystem; implementation pending.
+- Event Logger and Event Append Cooldown Controller: deferred.
+- Behavioral testing: deferred.
+- Git push: not claimed.
+
+The 24 November session completed the current Admission Control milestone and clarified the generic environment boundary for the next phase of Agent 
+Action Processing. The next milestone is to design and freeze the generic execution and verification contracts before implementing the Action Executor 
+and environment-specific adapters.

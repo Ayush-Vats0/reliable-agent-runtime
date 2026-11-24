@@ -15,4 +15,4 @@ enum class AdmissionDecision
 
 #endif
 
-//// Represents the admission decision for an individual request.
+// Represents the aggregate admission decision for a request.

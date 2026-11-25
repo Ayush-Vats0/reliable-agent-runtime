@@ -1,5 +1,5 @@
 #include "runtime/simulated_environment/warehouse_simulator.hpp"
-
+#include "runtime/simulated_environment/warehouse_action_payloads.hpp"
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -166,5 +166,252 @@ std::optional<WarehouseSimulator::Quantity> WarehouseSimulator::locationCapacity
 
     return iterator->second;
 }
+
+
+WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActionPayload& action)
+{
+    switch (action.actionType())
+    {
+        case WarehouseActionType::INSPECT_INVENTORY:
+        {
+            const auto* inspect = dynamic_cast<const InspectInventoryAction*>(&action);
+
+            if (inspect == nullptr)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (!hasSku(inspect->skuId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+            }
+
+            if (!hasLocation(inspect->locationId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+            }
+
+            const auto quantity = inventoryQuantity(inspect->skuId(), inspect->locationId());
+
+            const auto occupancy = locationOccupancy(inspect->locationId());
+
+            const auto capacity = locationCapacity(inspect->locationId());
+
+            if (!quantity.has_value() || !occupancy.has_value() || !capacity.has_value() || *occupancy > *capacity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+        }
+
+        case WarehouseActionType::RECEIVE_STOCK:
+        {
+            const auto* receive = dynamic_cast<const ReceiveStockAction*>(&action);
+
+            if (receive == nullptr)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (receive->quantity() == 0)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (!hasSku(receive->skuId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+            }
+
+            if (!hasLocation(receive->locationId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+            }
+
+            const auto occupancy = locationOccupancy(receive->locationId());
+
+            const auto capacity = locationCapacity(receive->locationId());
+
+            const auto current_quantity = inventoryQuantity(receive->skuId(), receive->locationId());
+
+            if (!occupancy.has_value() || !capacity.has_value() || !current_quantity.has_value() || *occupancy > *capacity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            if (receive->quantity() > *capacity - *occupancy)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED};
+            }
+
+            if (receive->quantity() > std::numeric_limits<Quantity>::max() - *current_quantity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            auto& sku_inventory = inventory_by_sku_[receive->skuId()];
+
+            auto [inventory_iterator, inserted] = sku_inventory.try_emplace(receive->locationId(), Quantity{0});
+
+            (void)inserted;
+
+            inventory_iterator->second += receive->quantity();
+
+            location_occupancy_.at(receive->locationId()) += receive->quantity();
+
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+        }
+
+        case WarehouseActionType::PICK_STOCK:
+        {
+            const auto* pick = dynamic_cast<const PickStockAction*>(&action);
+
+            if (pick == nullptr)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (pick->quantity() == 0)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (!hasSku(pick->skuId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+            }
+
+            if (!hasLocation(pick->locationId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+            }
+
+            const auto current_quantity = inventoryQuantity(pick->skuId(), pick->locationId());
+
+            const auto occupancy = locationOccupancy(pick->locationId());
+
+            const auto capacity = locationCapacity(pick->locationId());
+
+            if (!current_quantity.has_value() || !occupancy.has_value() || !capacity.has_value() || *occupancy > *capacity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            if (*current_quantity < pick->quantity())
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK};
+            }
+
+            if (*occupancy < pick->quantity())
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            auto& sku_inventory = inventory_by_sku_.at(pick->skuId());
+
+            auto& inventory_quantity = sku_inventory.at(pick->locationId());
+
+            inventory_quantity -= pick->quantity();
+
+            location_occupancy_.at(pick->locationId()) -= pick->quantity();
+
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+        }
+
+        case WarehouseActionType::TRANSFER_STOCK:
+        {
+            const auto* transfer = dynamic_cast<const TransferStockAction*>(&action);
+
+            if (transfer == nullptr)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (transfer->quantity() == 0 || transfer->sourceLocationId() == transfer->destinationLocationId())
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+            }
+
+            if (!hasSku(transfer->skuId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+            }
+
+            if (!hasLocation(transfer->sourceLocationId()) || !hasLocation(transfer->destinationLocationId()))
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+            }
+
+            const auto source_quantity = inventoryQuantity(transfer->skuId(), transfer->sourceLocationId());
+
+            const auto source_occupancy = locationOccupancy(transfer->sourceLocationId());
+
+            const auto destination_occupancy = locationOccupancy(transfer->destinationLocationId());
+
+            const auto destination_capacity = locationCapacity(transfer->destinationLocationId());
+
+            const auto destination_quantity = inventoryQuantity(transfer->skuId(), transfer->destinationLocationId());
+
+            const auto source_capacity = locationCapacity(transfer->sourceLocationId());
+
+            if (!source_quantity.has_value() || !source_occupancy.has_value() || !destination_occupancy.has_value() || !destination_capacity.has_value()
+                || !destination_quantity.has_value() || !source_capacity.has_value() || *source_occupancy > *source_capacity
+                || *destination_occupancy > *destination_capacity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            if (*source_quantity < transfer->quantity())
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK};
+            }
+
+            if (*source_occupancy < transfer->quantity())
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            if (transfer->quantity() > *destination_capacity - *destination_occupancy)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED};
+            }
+
+            if (transfer->quantity() > std::numeric_limits<Quantity>::max() - *destination_quantity)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            if (transfer->quantity() > std::numeric_limits<Quantity>::max() - *destination_occupancy)
+            {
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+            }
+
+            auto& sku_inventory = inventory_by_sku_.at(transfer->skuId());
+
+            auto& source_inventory = sku_inventory.at(transfer->sourceLocationId());
+
+            // Prepare the destination entry before changing either
+            // inventory quantity or location occupancy.
+            auto [destination_iterator, inserted] = sku_inventory.try_emplace(transfer->destinationLocationId(), Quantity{0});
+
+            (void)inserted;
+
+            // Commit: all domain checks have passed.
+            source_inventory -= transfer->quantity();
+
+            destination_iterator->second += transfer->quantity();
+
+            location_occupancy_.at(transfer->sourceLocationId()) -= transfer->quantity();
+
+            location_occupancy_.at(transfer->destinationLocationId()) += transfer->quantity();
+
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+        }
+    }
+
+    return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+}
+
 
 } // namespace runtime::warehouse

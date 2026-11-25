@@ -6747,3 +6747,546 @@ This entry is prepared for local review and append to `Engineering-Collaboration
 The 24 November session completed the current Admission Control milestone and clarified the generic environment boundary for the next phase of Agent 
 Action Processing. The next milestone is to design and freeze the generic execution and verification contracts before implementing the Action Executor 
 and environment-specific adapters.
+
+# Part XIX — Agent Action Processing: Execution, Verification, Authorization, and Executor Integration
+
+**Date:** 25 November 2026
+**Project:** Reliable Agent Runtime and Recovery Engine
+**Block:** 2.2 — Core Types and Data Model / Agent Action Processing
+**Session status:** Multiple execution and verification components implemented; ActionExecutor completed and clean build confirmed.
+
+---
+
+## Section 147 — Session Objectives and Scope
+
+### 147.1 Objective
+
+The objective of today's engineering session was to advance the Agent Action Processing path beyond the previously established core data model and authorization design.
+
+The work focused on establishing the contracts and implementation boundaries required for the Runtime Controller to coordinate:
+
+1. A registered logical Operation.
+2. An ExecutionAttempt associated with that Operation.
+3. A validated execution request.
+4. A controlled call into the environment.
+5. A correlated execution result.
+6. Independent verification of the resulting environment state.
+7. Runtime-issued authorization before execution.
+
+The session was not limited to implementing the ActionExecutor. The ActionExecutor was the final component in a sequence of contracts 
+and adapters that were designed and implemented during the day.
+
+### 147.2 Scope discipline
+
+The work remained within the Agent Action Processing and execution/verification foundation.
+
+Recovery and Reconciliation were not absorbed into the execution components. 
+Event Logger integration and the required pre-execution event append barrier remain separate integration work.
+
+---
+
+## Section 148 — Operation Ownership and Execution Data
+
+### 148.1 Operation ownership
+
+The Operation implementation was advanced so that the logical Operation owns its validated action and expected-outcome representations.
+
+The ownership model preserves the distinction between:
+
+- The logical Operation, identified by OperationId.
+- A particular execution attempt, identified by AttemptId.
+- The action that has been validated for execution.
+- The expected outcome against which the environment can later be verified.
+
+The validated action and expected outcome are retained through shared immutable representations.
+
+### 148.2 Design significance
+
+This ownership arrangement avoids requiring the Runtime Controller to duplicate or independently reconstruct the validated request data.
+
+The Operation remains the logical record of the work. It does not become the execution authority.
+
+The Runtime Controller remains responsible for coordinating lifecycle and authorization.
+
+### 148.3 Build status
+
+The Operation ownership changes were reported as clean-built.
+
+---
+
+## Section 149 — Execution Outcome and ExecutionResult
+
+### 149.1 Execution outcome model
+
+The execution result model was established using four distinct outcomes:
+
+- `CONFIRMED_SUCCESS`
+- `CONFIRMED_FAILURE`
+- `PENDING`
+- `UNKNOWN`
+
+These outcomes represent materially different execution knowledge.
+
+A confirmed success means the execution layer has a confirmed successful result.
+
+A confirmed failure means the execution layer has a confirmed failure result.
+
+A pending result means the execution has not yet reached a final confirmed outcome.
+
+An unknown result means the execution layer cannot establish a reliable outcome.
+
+### 149.2 ExecutionResult
+
+The `ExecutionResult` type was implemented to carry the correlated execution information:
+
+- OperationId
+- AttemptId
+- Execution outcome
+
+The result is immutable and nonassignable.
+
+### 149.3 Design significance
+
+OperationId alone is insufficient to distinguish repeated execution attempts for the same logical Operation.
+
+The result therefore carries both OperationId and AttemptId, allowing the receiving Runtime Controller to identify the exact attempt to which the result belongs.
+
+`PENDING` and `UNKNOWN` remain distinct. Neither should be interpreted as permission to retry automatically.
+
+### 149.4 Build status
+
+The ExecutionResult implementation and compile-time test were completed and clean-built.
+
+---
+
+## Section 150 — EnvironmentExecutionPort Contract
+
+### 150.1 Purpose
+
+A generic environment execution boundary was established so that the execution layer does not depend directly on a particular simulated or real environment.
+
+The interface provides:
+
+- `execute(const ExecutionRequest&)`
+- `queryResult(OperationId, AttemptId)`
+
+The execution operation returns an `ExecutionResult`.
+
+### 150.2 Responsibility boundary
+
+The EnvironmentExecutionPort represents the environment-facing execution contract.
+
+It does not own Runtime lifecycle authority, authorization issuance, execution holds, recovery policy, or attempt-status authorization.
+
+The read-only result query provides a separate means of checking a previously submitted execution without treating the query itself as a new execution.
+
+### 150.3 Build status
+
+The execution request and EnvironmentExecutionPort contract were implemented with a compile-time test and reported clean-built.
+
+---
+
+## Section 151 — Warehouse Simulator Action Mutation
+
+### 151.1 Simulator execution entry point
+
+The warehouse simulator's action mutation path was implemented through:
+
+`WarehouseSimulator::executeAction(const WarehouseActionPayload&)`
+
+The simulator supports the warehouse action categories developed for the project, including:
+
+- Inspect
+- Receive
+- Pick
+- Transfer
+
+### 151.2 Domain-level outcomes
+
+The simulator distinguishes domain-level execution outcomes, including:
+
+- `SUCCEEDED`
+- `INVALID_ACTION`
+- `SKU_NOT_REGISTERED`
+- `LOCATION_NOT_REGISTERED`
+- `INSUFFICIENT_STOCK`
+- `CAPACITY_EXCEEDED`
+- `STATE_INCONSISTENT`
+
+### 151.3 Validation and mutation
+
+The simulator validates the applicable action conditions before mutating warehouse state.
+
+This preserves the requirement that invalid domain actions should not partially mutate the simulated environment.
+
+### 151.4 Design significance
+
+The simulator is the domain-state mutation boundary.
+
+The execution port adapts the simulator to the generic execution contract, while the simulator itself remains responsible for warehouse-specific action rules.
+
+### 151.5 Build status
+
+The warehouse action mutation implementation was completed and clean-built.
+
+---
+
+## Section 152 — WarehouseExecutionPort and Attempt Receipt Protection
+
+### 152.1 Adapter implementation
+
+The WarehouseExecutionPort was implemented as an adapter between the generic EnvironmentExecutionPort contract and the WarehouseSimulator.
+
+The implementation uses:
+
+- A reference to the warehouse simulator.
+- A receipt ledger keyed by AttemptId.
+- Stored OperationId, AttemptId, execution outcome, and completion information.
+
+### 152.2 Duplicate-attempt protection
+
+The receipt ledger prevents the same AttemptId from causing repeated warehouse mutation.
+
+When a previously recorded AttemptId is submitted again with the same OperationId, the port returns the recorded outcome rather than executing the action again.
+
+If the same AttemptId is associated with a different OperationId, the port returns `UNKNOWN` and does not execute the action.
+
+### 152.3 Receipt reservation
+
+The implementation reserves the execution receipt before invoking the simulator.
+
+This establishes the attempt's record before domain mutation begins and helps prevent duplicate mutation through repeated calls using the same AttemptId.
+
+### 152.4 Failure and uncertainty handling
+
+The WarehouseExecutionPort distinguishes ordinary domain failures from execution uncertainty.
+
+Ordinary domain failures are translated to `CONFIRMED_FAILURE`.
+
+Unknown execution conditions, exceptions, or inconsistent simulator state are translated to `UNKNOWN`.
+
+The result-query path remains read-only.
+
+### 152.5 Design significance
+
+The receipt ledger is an execution-adapter safeguard. It is not a replacement for Runtime authorization, Operation lifecycle control, or Recovery and Reconciliation.
+
+It also does not establish distributed exactly-once execution. The project remains a sequential, single-process V1 system.
+
+### 152.6 Build status
+
+The WarehouseExecutionPort implementation and its compile-time test were completed, added to CMake, and clean-built.
+
+---
+
+## Section 153 — VerificationResult and VerificationOutcome
+
+### 153.1 Verification result model
+
+A separate verification result model was implemented.
+
+The verification outcomes are:
+
+- `SATISFIED`
+- `MISMATCH`
+- `PENDING`
+- `ERROR`
+
+### 153.2 Correlation and immutability
+
+VerificationResult carries OperationId and AttemptId together with the verification outcome.
+
+The result is immutable and nonassignable.
+
+### 153.3 Design significance
+
+Execution and verification answer different questions.
+
+Execution reports what the execution layer knows about the execution attempt.
+
+Verification evaluates whether the observed environment state satisfies the expected outcome.
+
+A confirmed execution result must not automatically be treated as proof that the expected state was achieved.
+
+### 153.4 Build status
+
+The VerificationResult header and source implementation were completed.
+
+The OperationId and AttemptId include paths were corrected to:
+
+- `runtime/operation/operation_id.hpp`
+- `runtime/operation/attempt_id.hpp`
+
+The corrected implementation was reported clean-built.
+
+---
+
+## Section 154 — EnvironmentVerifier Contract
+
+### 154.1 Generic verification interface
+
+The EnvironmentVerifier contract was established as a generic verification boundary.
+
+Its interface is:
+
+`verify(OperationId, AttemptId, const runtime::common::ValidatedExpectedOutcome&) const`
+
+The method returns a VerificationResult.
+
+### 154.2 Responsibility boundary
+
+The EnvironmentVerifier receives the expected outcome and evaluates it against environment observations.
+
+It does not issue execution authorization, mutate the environment, control Operation lifecycle, or perform recovery.
+
+### 154.3 Design significance
+
+The generic interface separates verification policy and result representation from the concrete environment.
+
+It allows the Runtime Controller to coordinate verification without embedding warehouse-specific state inspection into the controller itself.
+
+---
+
+## Section 155 — WarehouseEnvironmentVerifier
+
+### 155.1 Concrete verifier
+
+The WarehouseEnvironmentVerifier was implemented using a const reference to the warehouse simulator.
+
+The verifier uses read-only environment observations, including `inventoryQuantity()`, to evaluate supported expected-outcome types.
+
+### 155.2 Supported expected outcomes
+
+The implementation supports:
+
+- `InventoryQuantityExpectedOutcome`
+- `TransferExpectedOutcome`
+
+### 155.3 Verification behavior
+
+The verifier compares the expected state with the observed warehouse state.
+
+- Matching observations produce `SATISFIED`.
+- A known mismatch produces `MISMATCH`.
+- Unsupported expected-outcome types or unavailable observations produce `ERROR`.
+
+### 155.4 Design significance
+
+The verifier does not execute actions or mutate warehouse state.
+
+It independently checks the post-execution environment state, preserving the separation between execution and verification.
+
+### 155.5 Build status
+
+The WarehouseEnvironmentVerifier implementation, source file, compile-time test, and CMake entries were completed and clean-built.
+
+---
+
+## Section 156 — ExecutionAuthorization
+
+### 156.1 Authorization type
+
+The ExecutionAuthorization type was implemented with a private constructor.
+
+RuntimeController is the sole authorized issuer.
+
+The authorization is bound to:
+
+- OperationId
+- AttemptId
+
+### 156.2 Single-use consumption
+
+The authorization exposes a one-time `tryConsume()` operation.
+
+The token is noncopyable and nonmovable.
+
+### 156.3 Design significance
+
+The authorization token represents permission for a particular Operation and a particular Attempt.
+
+It is not a general permission to execute arbitrary actions.
+
+The token is separate from admission acceptance and from the validated action representation.
+
+### 156.4 Source organization
+
+The actual project paths confirmed during implementation are:
+
+- `include/runtime/execution/execution_authorization.hpp`
+- `src/operation/execution_authorization.cpp`
+- `tests/execution/execution_authorization_compile_test.cpp`
+
+### 156.5 Build status
+
+The compile-time test verified copy and move restrictions, getter signatures, and the return type of `tryConsume()`.
+
+The implementation and test were reported clean-built.
+
+---
+
+## Section 157 — ActionExecutor
+
+### 157.1 Purpose
+
+The ActionExecutor was implemented as the controlled execution component that receives an ExecutionRequest and an ExecutionAuthorization, 
+then invokes the EnvironmentExecutionPort.
+
+Its public interface is:
+
+`ActionExecutor(EnvironmentExecutionPort&)`
+
+and
+
+`execute(const ExecutionRequest&, runtime::ExecutionAuthorization&) -> ExecutionResult`
+
+### 157.2 Execution sequence
+
+The ActionExecutor follows this sequence:
+
+1. Compare the authorization's OperationId and AttemptId with the request's identifiers.
+2. If the identifiers do not match, return `UNKNOWN` without consuming the authorization and without calling the environment port.
+3. Attempt to consume the authorization.
+4. If the authorization has already been consumed, return `UNKNOWN` without calling the environment port.
+5. Invoke the EnvironmentExecutionPort.
+6. Validate that the returned ExecutionResult carries the expected OperationId and AttemptId.
+7. If the returned identifiers do not match, return `UNKNOWN`.
+8. If the environment port throws an exception, return `UNKNOWN`.
+
+### 157.3 Responsibility boundaries
+
+The ActionExecutor does not:
+
+- Issue authorization.
+- Control Operation lifecycle.
+- Update ExecutionAttempt status.
+- Activate or release execution holds.
+- Perform verification.
+- Perform recovery or reconciliation.
+- Automatically retry uncertain execution.
+
+These responsibilities remain outside the executor.
+
+### 157.4 Design significance
+
+The ActionExecutor is the boundary between Runtime-issued execution permission and the environment execution interface.
+
+It validates the correlation and consumption of the authorization before delegating execution.
+
+The executor does not independently decide whether the Operation is permitted to run. That decision belongs to the Runtime Controller.
+
+### 157.5 Compile-time test and build status
+
+The ActionExecutor compile-time test verifies:
+
+- Construction from an EnvironmentExecutionPort reference.
+- Noncopyable and nonmovable semantics.
+- The execute method's return type.
+
+The implementation and test were added to CMake.
+
+The user reported a successful clean build, including the runtime library and test object targets.
+
+---
+
+## Section 158 — Consolidated Design Decisions and Engineering Outcomes
+
+The following design principles were reinforced or implemented across today's work:
+
+1. OperationId identifies the logical Operation; AttemptId identifies a specific execution attempt.
+2. ExecutionResult and VerificationResult carry both identifiers.
+3. Execution and verification remain separate contracts.
+4. The environment execution interface is generic and environment-independent.
+5. Warehouse-specific mutation remains inside the simulator.
+6. WarehouseExecutionPort adapts the simulator to the generic execution contract.
+7. Attempt receipts prevent repeated mutation through duplicate AttemptId submissions in the current sequential V1 design.
+8. The execution port's result query is read-only.
+9. RuntimeController remains the sole issuer of ExecutionAuthorization.
+10. ExecutionAuthorization is bound to one Operation and one Attempt and is consumed before the environment call.
+11. ActionExecutor validates authorization correlation and result correlation.
+12. `PENDING` and `UNKNOWN` remain distinct from confirmed outcomes.
+13. Execution uncertainty is not converted into automatic retry.
+14. Verification observes the environment independently and does not mutate it.
+15. Recovery and Reconciliation remain separate from the executor and verifier.
+
+---
+
+## Section 159 — Testing, Build Evidence, and Limitations
+
+### 159.1 Build evidence
+
+During the session, the user reported successful clean builds for the completed components, including:
+
+- Operation ownership changes
+- ExecutionResult
+- EnvironmentExecutionPort
+- Warehouse simulator action mutation
+- WarehouseExecutionPort
+- VerificationResult
+- WarehouseEnvironmentVerifier
+- ExecutionAuthorization
+- ActionExecutor
+
+Compile-time tests were added for the relevant types and interfaces.
+
+### 159.2 Limitations
+
+The compile-time tests establish interface and type-property requirements. They do not yet establish complete runtime behavioral coverage.
+
+Behavioral tests for the ActionExecutor and the broader execution path remain future work.
+
+The authorization's consumed flag is not atomic. This is consistent with the currently defined sequential, single-process V1 model, 
+but it must not be described as a thread-safe authorization mechanism.
+
+The WarehouseExecutionPort receipt ledger also does not establish distributed exactly-once execution or durable recovery across process failure.
+
+---
+
+## Section 160 — Remaining Integration Work
+
+The completed components provide the foundation for Runtime Controller coordination, but the full Agent Action Processing path is not yet complete.
+
+Remaining work includes:
+
+1. Inspect and integrate the current Operation and ExecutionAttempt interfaces.
+2. Coordinate attempt creation through Runtime-issued AttemptCreationAuthorization.
+3. Coordinate attempt-status updates through Runtime-issued AttemptStatusUpdateAuthorization.
+4. Implement Runtime Controller orchestration of the Operation, attempt, authorization, executor, and result.
+5. Ensure the required pre-execution event append barrier is enforced before execution authorization and execution.
+6. Integrate the Event Logger and shared append gateway when their implementation phase begins.
+7. Coordinate verification without merging verification into execution.
+8. Preserve unresolved-operation execution hold semantics.
+9. Add behavioral tests for the execution and verification path.
+10. Continue to Recovery and Reconciliation only after the Agent Action Processing path is sufficiently complete.
+
+---
+
+## Section 161 — End-of-Session Checkpoint
+
+### Completed today
+
+The session advanced multiple layers of Agent Action Processing:
+
+- Operation ownership of validated action and expected outcome.
+- Execution outcome and immutable ExecutionResult.
+- Generic EnvironmentExecutionPort contract.
+- Warehouse simulator action mutation.
+- WarehouseExecutionPort with attempt receipt protection.
+- VerificationOutcome and immutable VerificationResult.
+- Generic EnvironmentVerifier contract.
+- WarehouseEnvironmentVerifier.
+- Runtime-issued ExecutionAuthorization.
+- ActionExecutor authorization and result-correlation checks.
+
+The user reported successful clean builds for the completed components.
+
+### Current checkpoint
+
+The project has completed important execution and verification contracts and their initial implementations.
+
+The next major task is Runtime Controller coordination of these components, while preserving the existing authorization model and 
+the pre-execution event append invariant.
+
+**End-of-session status:** Agent Action Processing groundwork substantially advanced. ActionExecutor completed. Runtime Controller integration remains pending. 
+Event Logger and Recovery & Reconciliation remain separate planned stages.
+

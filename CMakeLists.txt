@@ -13,6 +13,7 @@ add_library(runtime
     src/operation/operation_factory.cpp
     src/operation/attempt_creation_authorization.cpp
     src/operation/attempt_status_update_authorization.cpp
+    src/operation/execution_authorization.cpp
     src/restriction_registry/restriction_record.cpp
     src/restriction_registry/restriction_activation_authorization.cpp
     src/restriction_registry/restriction_release_authorization.cpp
@@ -27,6 +28,10 @@ add_library(runtime
     src/admission_control/action_type_allowlist_parameters.cpp
     src/admission_control/policy_factory.cpp
     src/admission_control/admission_controller.cpp
+    src/simulated_environment/warehouse_execution_port.cpp
+    src/verification/verification_result.cpp
+    src/simulated_environment/warehouse_environment_verifier.cpp
+    src/execution/action_executor.cpp
 )
 
 target_include_directories(runtime
@@ -56,6 +61,12 @@ add_library(tests OBJECT
     tests/admission_control/policy_configuration_validator_signature_test.cpp
     tests/admission_control/policy_result_aggregator_signature_test.cpp
     tests/admission_control/policy_factory_signature_test.cpp
+    tests/execution/execution_result_compile_time_test.cpp
+    tests/execution/environment_execution_port_compile_time_test.cpp
+    tests/simulated_environment/warehouse_execution_port_compile_time_test.cpp
+    tests/simulated_environment/warehouse_environment_verifier_compile_time_test.cpp
+    tests/execution/execution_authorization_compile_test.cpp
+    tests/execution/action_executor_compile_time_test.cpp
 )
 
 target_include_directories(tests

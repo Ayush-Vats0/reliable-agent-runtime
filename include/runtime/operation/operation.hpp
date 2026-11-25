@@ -5,7 +5,10 @@
 #include <optional>
 #include <cstddef>
 #include <vector>
+#include <memory>
 
+#include "runtime/common/validated_action.hpp"
+#include "runtime/common/validated_expected_outcome.hpp"
 #include "operation_id.hpp"
 #include "lifecycle_state.hpp"
 #include "execution_attempt.hpp"
@@ -33,6 +36,11 @@ private:
     OperationId operation_id;
     LifecycleState lifecycle_state;
 
+    // Operation-owned validated request
+    std::shared_ptr<const runtime::common::ValidatedAction> validated_action;
+
+    std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome;
+
     // Operation-owned execution attempt history
     std::vector<ExecutionAttempt> attempts;
 
@@ -40,7 +48,8 @@ private:
     bool isLifecycleTransitionPermitted(LifecycleState current_state, LifecycleState requested_state) const;
 
     // OperationFactory is the sole creator of Operation.
-    explicit Operation(const OperationId& operation_id);
+    explicit Operation(const OperationId& operation_id, std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
+    std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome);
 
     friend class OperationFactory;
 
@@ -59,6 +68,11 @@ public:
     LifecycleState getLifecycleState() const;
 
     std::size_t getAttemptCount() const;
+
+    // Read-only access to the Operation's validated request
+    const std::shared_ptr<const runtime::common::ValidatedAction>& getValidatedAction() const;
+
+    const std::shared_ptr<const runtime::common::ValidatedExpectedOutcome>& getValidatedExpectedOutcome() const;
 
     // Detached attempt lookup
     std::optional<ExecutionAttemptSnapshot> findAttempt(const AttemptId& attempt_id) const;

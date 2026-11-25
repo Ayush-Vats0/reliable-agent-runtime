@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "runtime/simulated_environment/warehouse_simulation_result.hpp"
 
 namespace runtime::warehouse
 {
@@ -22,6 +23,8 @@ struct WarehouseInventoryEntry final
     std::string location_id;
     std::uint64_t quantity;
 };
+
+class WarehouseActionPayload;
 
 class WarehouseSimulator final
 {
@@ -45,6 +48,9 @@ public:
 
     [[nodiscard]]
     std::optional<Quantity> locationCapacity(const std::string& location_id) const;
+
+    [[nodiscard]]
+    WarehouseSimulationResult executeAction(const WarehouseActionPayload& action);
 
 private:
     std::unordered_set<std::string> registered_sku_ids_;

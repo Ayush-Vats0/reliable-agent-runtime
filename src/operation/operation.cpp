@@ -3,14 +3,26 @@
 #include "runtime/operation/attempt_status_update_authorization.hpp"
 #include <limits>
 #include <utility>
+#include <stdexcept>
 
 namespace runtime
 {
    //Constructor
-   Operation::Operation(const OperationId& operation_id) : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), attempts()
-   {
+   Operation::Operation(const OperationId& operation_id, std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
+   std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome)
+    : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), validated_action(std::move(validated_action)),
+      validated_expected_outcome(std::move(validated_expected_outcome)), attempts()
+    {
+    if (!this->validated_action)
+    {
+        throw std::invalid_argument("Operation requires a validated action");
+    }
 
-   }
+    if (!this->validated_expected_outcome)
+    {
+        throw std::invalid_argument("Operation requires a validated expected outcome");
+    }
+}
 
 /*
   operation_id(operation_id) initializes the Operation's identity.
@@ -108,6 +120,16 @@ namespace runtime
     std::size_t Operation::getAttemptCount() const
     {
          return attempts.size();
+    }
+
+    const std::shared_ptr<const runtime::common::ValidatedAction>& Operation::getValidatedAction() const
+    {
+         return validated_action;
+    }
+
+    const std::shared_ptr<const runtime::common::ValidatedExpectedOutcome>& Operation::getValidatedExpectedOutcome() const
+    {
+         return validated_expected_outcome;
     }
 
 /*

@@ -1,0 +1,50 @@
+#pragma once
+
+#include <optional>
+#include <vector>
+#include <string>
+
+#include "runtime/execution/environment_execution_port.hpp"
+#include "runtime/simulated_environment/warehouse_simulator.hpp"
+
+namespace runtime::warehouse
+{
+
+class WarehouseExecutionPort final
+    : public runtime::execution::EnvironmentExecutionPort
+{
+public:
+    explicit WarehouseExecutionPort(WarehouseSimulator& simulator) noexcept;
+
+    WarehouseExecutionPort(const WarehouseExecutionPort&) = delete;
+    WarehouseExecutionPort(WarehouseExecutionPort&&) = delete;
+
+    WarehouseExecutionPort& operator=(const WarehouseExecutionPort&) = delete;
+    WarehouseExecutionPort& operator=(WarehouseExecutionPort&&) = delete;
+
+    [[nodiscard]]
+    runtime::execution::ExecutionResult execute(const runtime::execution::ExecutionRequest& request) override;
+
+    [[nodiscard]]
+    std::optional<runtime::execution::ExecutionResult> queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id) const override;
+
+private:
+    struct Receipt final
+    {
+        runtime::OperationId operation_id;
+        runtime::AttemptId attempt_id;
+        runtime::execution::ExecutionOutcome outcome;
+        bool completed;
+    };
+
+    [[nodiscard]]
+    static runtime::execution::ExecutionOutcome mapSimulationStatus(WarehouseSimulationStatus status) noexcept;
+
+    WarehouseSimulator& simulator_;
+
+    // V1 is single-process and sequential.
+    // The key is the AttemptId's string value.
+    std::vector<Receipt> receipts_;
+};
+
+} // namespace runtime::warehouse

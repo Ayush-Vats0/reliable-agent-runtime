@@ -7290,3 +7290,620 @@ the pre-execution event append invariant.
 **End-of-session status:** Agent Action Processing groundwork substantially advanced. ActionExecutor completed. Runtime Controller integration remains pending. 
 Event Logger and Recovery & Reconciliation remain separate planned stages.
 
+---
+
+# Part XVIII — Daily Engineering Record — 2026-11-26
+
+## 136. Session objectives
+
+- Resume Project 1 — Reliable Agent Runtime and Recovery Engine from the latest implementation checkpoint.
+- Continue RuntimeController implementation without reopening the frozen v0.2 architecture.
+- Complete the remaining pre-registration action-processing flow.
+- Implement Operation creation, identity assignment, factory construction and registry registration.
+- Preserve the original immutable ActionIntent within the logical Operation.
+- Review the resulting RuntimeController implementation and compile the integrated code.
+- Examine the dependency between RuntimeController Part 4 and the Event Logger.
+- Resolve the implementation-order conflict between the earlier deferred Event Logger plan and the frozen architecture's required pre-execution event append barrier.
+- Prepare a live engineering handover and a study guide covering today's work.
+- Prepare the daily journal entry in the established append-only journal format.
+- Establish the next session checkpoint for Event Logger and Event Append Cooldown Controller.
+
+The session continued the implementation of Agent Action Processing. It did not restart the project design or reopen the frozen v0.2 baseline.
+
+## 137. Human → AI: questions, requirements and challenges
+
+### 137.1 Continuing RuntimeController implementation
+
+The human contributor continued from the previous RuntimeController checkpoint and requested that implementation proceed incrementally.
+
+The agreed collaboration method remained:
+
+1. Discuss the next implementation unit.
+2. Explain its responsibility and relationship to neighbouring components.
+3. Review the relevant interface and data structures.
+4. Provide implementation code in manageable blocks.
+5. Assemble and review the code.
+6. Compile locally.
+7. Confirm the build result before proceeding.
+
+The human continued to assemble the source code locally rather than delegating direct repository modification.
+
+### 137.2 Operation creation and registration
+
+The session addressed the final pre-registration stages of `RuntimeController::processAction()`.
+
+The discussion examined:
+
+- When an Operation should be created.
+- Who generates the OperationId.
+- How OperationFactory receives the original request and validated data.
+- How OperationRegistry registration should be handled.
+- When ownership transfers to OperationRegistry.
+- Which result statuses should be returned if construction or registration fails.
+- Whether an OperationId should be returned before registration succeeds.
+
+The human required the implementation to preserve the existing ownership and authority boundaries rather than introduce shortcuts for the sake of completing the method.
+
+### 137.3 Retaining the original ActionIntent
+
+A significant implementation detail was identified and corrected during the session.
+
+The Operation must retain the original immutable `ActionIntent`, not only its validated action and expected-outcome representations.
+
+The original request is the logical request submitted by the Agent. 
+The validated objects are derived representations used by the Runtime and environment-specific validation process.
+
+The factory and Operation interfaces were therefore adjusted to carry the original request through Operation creation.
+
+### 137.4 Status and result semantics
+
+The session examined the distinction between intermediate processing stages and externally meaningful processing results.
+
+Temporary development statuses had been introduced while implementing the pipeline. The human removed the temporary statuses from the final status enumeration.
+
+The result model must not expose development-only checkpoints as permanent public outcomes.
+
+### 137.5 The Part 4 dependency challenge
+
+The principal architectural challenge emerged while preparing to complete RuntimeController Part 4.
+
+The frozen architecture requires a successful pre-execution event append before RuntimeController issues `ExecutionAuthorization` or 
+invokes the environment execution port.
+
+However, Event Logger and Event Append Cooldown Controller had previously been deferred until after Agent Action Processing.
+
+This created a genuine dependency conflict:
+
+- Completing Part 4 requires the event append barrier.
+- The append barrier cannot be implemented correctly without the shared event-recording capability.
+- The shared append capability had been scheduled for a later stage.
+
+The human reconsidered the implementation sequence and concluded that the Event Logger and Event Append Cooldown Controller should now be 
+addressed before finishing Part 4.
+
+This was a dependency-driven sequencing correction, not a decision to abandon the frozen architecture.
+
+### 137.6 Documentation and continuity
+
+At the end of the session, the human requested:
+
+- A live engineering handover.
+- A study guide in a structured learning format.
+- A daily journal entry using the existing journal template.
+- A checkpoint preserving the exact current state and next task.
+
+The purpose was to preserve the implementation and reasoning so that the next session could continue without reconstructing the entire discussion.
+
+## 138. AI → Human: analysis, explanations and alternatives
+
+### 138.1 RuntimeController pipeline analysis
+
+The pre-registration pipeline was reviewed as a sequence of independently owned checks and decisions.
+
+The analysis reinforced that RuntimeController coordinates the flow but does not replace the 
+responsibilities of EnvironmentValidator, RestrictionRegistry, AdmissionController, OperationFactory or OperationRegistry.
+
+The pipeline must return early when a request is rejected, held or cannot be evaluated reliably.
+
+### 138.2 Admission-result integrity
+
+RuntimeController must not blindly trust an aggregate admission decision.
+
+The implementation validates the completion state, decision presence, policy results, policy outcomes and consistency between the individual policy 
+outcomes and the aggregate decision.
+
+The aggregate precedence remains:
+
+```text
+ERROR
+  ↓
+REJECT
+  ↓
+HOLD
+  ↓
+ACCEPT
+```
+
+An evaluation error is treated as an unreliable evaluation and fails closed.
+
+Reason codes from the aggregate result and individual policy results are preserved so that the returned processing result retains useful diagnostic information.
+
+### 138.3 Operation creation and identity
+
+The analysis confirmed that RuntimeController obtains the OperationId through `IdentifierProvider`.
+
+OperationFactory constructs the Operation but does not generate identity and does not become execution authority.
+
+The Operation is registered only after successful construction.
+
+An OperationId may be consumed even if construction or registration subsequently fails. 
+Such gaps are acceptable because identity uniqueness and non-reuse are more important than contiguous numbering.
+
+### 138.4 Registration ownership
+
+The ownership transfer contract was reinforced:
+
+- RuntimeController creates or receives the Operation through the factory.
+- RuntimeController submits it to OperationRegistry.
+- OperationRegistry takes ownership only when registration returns `REGISTERED`.
+- A failed registration must preserve caller ownership.
+
+The controller also performs defensive consistency checks around the registration result and ownership state.
+
+### 138.5 Event append barrier analysis
+
+The architecture requires the event append to act as a barrier, not merely as a best-effort log operation.
+
+The required ordering is:
+
+```text
+Operation registered
+        ↓
+ExecutionAttempt created
+        ↓
+Required pre-execution event append
+        ↓
+ExecutionAuthorization issued
+        ↓
+ActionExecutor invoked
+        ↓
+Environment outcome verified
+```
+
+If the required append fails:
+
+- RuntimeController must not issue ExecutionAuthorization.
+- The environment execution port must not be invoked.
+- The attempt remains `NOT_STARTED`.
+- The Operation lifecycle becomes `FAILED`.
+- The failure reason must identify the append failure.
+- The result must not be classified as a confirmed executor failure.
+- The shared append gateway must not be bypassed to record the failure directly.
+
+If the gateway cannot record the failure, the Runtime must not claim that the failure event was successfully appended.
+
+### 138.6 Revised implementation sequence
+
+The earlier sequence deferred Event Logger until Agent Action Processing was complete.
+
+The latest analysis established that the frozen architecture's required pre-execution barrier makes the event subsystem a hard dependency for completing Part 4.
+
+The correct sequence is therefore:
+
+1. Pause RuntimeController Part 4.
+2. Design Event Logger responsibility boundary and append contract.
+3. Design Event Append Cooldown Controller.
+4. Implement and compile these dependencies incrementally.
+5. Return to RuntimeController Part 4.
+6. Complete execution and verification coordination.
+7. Review Agent Action Processing end-to-end.
+8. Implement Recovery & Reconciliation separately.
+9. Conduct behavioral, integration and end-to-end testing at the agreed final phase.
+10. Complete README last.
+
+## 139. Human decisions, corrections and clarifications
+
+The following decisions and corrections were confirmed during the session.
+
+### 139.1 Original ActionIntent retention
+
+Operation must retain the original immutable ActionIntent.
+
+The factory must receive the original request and pass it to the Operation constructor.
+
+The validated action and validated expected outcome remain separate validated representations.
+
+### 139.2 OperationId generation
+
+RuntimeController requests the OperationId from IdentifierProvider.
+
+OperationFactory does not generate identifiers.
+
+OperationId gaps are permitted when construction or registration fails. Identifiers are not rolled back or reused.
+
+### 139.3 Registration result semantics
+
+`OPERATION_ACCEPTED` means the Operation has been successfully registered.
+
+It does not mean that execution has started, completed or succeeded.
+
+The OperationId is returned only after successful registration.
+
+### 139.4 Ownership transfer
+
+OperationRegistry receives ownership only on `REGISTERED`.
+
+On registration failure, ownership remains with the caller.
+
+The controller must not report successful registration when the registry result and ownership state are inconsistent.
+
+### 139.5 Temporary status removal
+
+The temporary development statuses:
+
+- `RESTRICTIONS_CLEARED`
+- `PRECONDITIONS_PASSED`
+
+were removed from the final `ActionProcessingStatus` enumeration.
+
+`ADMISSION_HOLD` remains because it represents a genuine action-processing outcome.
+
+### 139.6 Event subsystem sequencing
+
+The human explicitly agreed to pause RuntimeController Part 4 and implement Event Logger and Event Append Cooldown Controller first.
+
+This supersedes the earlier sequencing note that deferred Event Logger until Agent Action Processing was fully complete.
+
+The architecture itself remains frozen. Only the implementation order has changed to satisfy a required dependency.
+
+### 139.7 Collaboration motto
+
+The human reaffirmed the governing engineering process:
+
+**Design discussion → frozen design decisions → implementation of those frozen design decisions.**
+
+Implementation must not begin while the relevant design contract remains unsettled.
+
+The assistant must not silently convert a proposal into an accepted decision or change a frozen decision for implementation convenience.
+
+## 140. Joint engineering outcomes
+
+### 140.1 RuntimeController pre-registration path
+
+The following action-processing stages are now implemented:
+
+1. Common ActionIntent envelope checks.
+2. Environment request validation.
+3. Restriction assessment.
+4. Admission evaluation and Runtime-side aggregate validation.
+5. Mutable environment precondition checks.
+6. OperationId generation.
+7. OperationFactory construction.
+8. OperationRegistry registration.
+
+Earlier processing failures return before Operation creation or registration.
+
+### 140.2 OperationFactory and Operation integration
+
+The factory interface now carries the original ActionIntent:
+
+```cpp
+static std::unique_ptr<Operation> create(
+    const OperationId& operation_id,
+    const ActionIntent& original_action_intent,
+    std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
+    std::shared_ptr<const runtime::common::ValidatedExpectedOutcome>
+        validated_expected_outcome);
+```
+
+The factory passes the original request to the Operation constructor.
+
+The Operation retains the original immutable request and exposes it through its established accessor.
+
+### 140.3 RuntimeController Part 3
+
+Part 3 was completed to the current implementation scope:
+
+- OperationId generation.
+- OperationFactory construction.
+- OperationRegistry registration.
+- Registration-result handling.
+- Ownership-transfer handling.
+- OperationId return only after successful registration.
+
+The result handling accounts for:
+
+- `REGISTERED`
+- `NULL_OPERATION`
+- `DUPLICATE_OPERATION_ID`
+- `EVENT_APPEND_REJECTED`
+- `INVALID_EVENT`
+
+The last two are defensive event-related registration results associated with the provisional event interface; 
+they are not currently returned by the implemented Registry path.
+
+### 140.4 Daily documentation artefacts
+
+The session also produced:
+
+- A live engineering handover.
+- A study guide consolidating today's implementation and learning.
+- A checkpoint identifying the next task and current project status.
+
+These documents preserve the implementation sequence, code structures, authority boundaries, build evidence and outstanding dependencies.
+
+## 141. Technical concepts and learning
+
+### 141.1 Request validation versus admission
+
+Validation determines whether the request is structurally and semantically valid for the environment.
+
+Admission determines whether the request is permitted to proceed under current policies and restrictions.
+
+A valid request may still be rejected or held.
+
+### 141.2 Restriction assessment versus Admission Control
+
+Restriction Registry assesses active restrictions and their blocking properties.
+
+A blocking restriction causes RuntimeController to return HOLD before Admission Control.
+
+If no blocking restriction exists, the request proceeds to Admission Control.
+
+Restriction eligibility does not itself authorise execution.
+
+### 141.3 Mutable preconditions
+
+Mutable preconditions are checked after admission and before Operation creation.
+
+This ensures that an action that cannot proceed under the current environment conditions does not create a registered logical Operation under the frozen pipeline.
+
+### 141.4 Logical Operation versus execution attempt
+
+Operation represents the logical request.
+
+ExecutionAttempt represents one executor invocation.
+
+The OperationId remains stable across attempts. Each attempt receives its own AttemptId and incremented attempt number.
+
+### 141.5 Ownership versus authority
+
+Operation owns its lifecycle state and attempt records.
+
+RuntimeController remains the authority that coordinates and authorises lifecycle and execution actions.
+
+OperationRegistry owns successfully registered Operation instances.
+
+These ownership relationships do not grant unrestricted execution authority to the owning components.
+
+### 141.6 Build evidence versus behavioural correctness
+
+A clean compilation confirms that the relevant source and compile-time checks integrate successfully.
+
+It does not establish that the runtime behaviour is correct.
+
+Behavioral, integration and end-to-end testing remain deferred.
+
+### 141.7 Event append as a correctness barrier
+
+The required pre-execution event append is part of the execution safety contract.
+
+It is not optional telemetry.
+
+A failed required append must prevent execution because the Runtime cannot satisfy the frozen event-recording requirement for that operation.
+
+### 141.8 Dependency-driven sequencing
+
+A project sequence is useful only while it respects the actual dependencies between components.
+
+When implementation reveals a hard dependency that was previously deferred, the sequence must be adjusted explicitly and documented.
+
+The change must preserve the architecture and its authority boundaries.
+
+## 142. Design decisions and rationale
+
+### 142.1 Accepted implementation decisions
+
+The following decisions were reaffirmed:
+
+1. RuntimeController remains the central orchestration component and sole execution authority.
+2. The pre-registration pipeline retains its established ordering.
+3. OperationId generation remains the responsibility of IdentifierProvider.
+4. OperationFactory constructs Operations but does not generate identity.
+5. Operation retains the original immutable ActionIntent.
+6. OperationRegistry owns an Operation only after successful registration.
+7. OperationId gaps are permitted and identifiers are not reused.
+8. `OPERATION_ACCEPTED` indicates registration, not execution success.
+9. Earlier request-processing failures do not create or register an Operation.
+10. Temporary development statuses are not part of the final public result enum.
+11. The required pre-execution append must succeed before execution authorization.
+12. Event Logger and Event Append Cooldown Controller must be designed and implemented before RuntimeController Part 4 is completed.
+
+### 142.2 Rationale for the sequence change
+
+The previous implementation order treated Event Logger as a later subsystem.
+
+Part 4 exposed that the pre-execution event append is a mandatory dependency rather than an optional integration detail.
+
+The sequence was therefore changed to:
+
+**Event Logger and append cooldown dependency → RuntimeController Part 4 → end-to-end Agent Action Processing review.**
+
+The frozen v0.2 architecture remains authoritative.
+
+## 143. Code / structures / interfaces discussed or implemented
+
+### 143.1 RuntimeController public interface
+
+```cpp
+[[nodiscard]]
+ActionProcessingResult processAction(const ActionIntent& intent);
+```
+
+### 143.2 RuntimeController dependencies
+
+The controller coordinates references to:
+
+```cpp
+environment::EnvironmentValidator&
+RestrictionRegistry&
+AdmissionController&
+OperationRegistry&
+execution::ActionExecutor&
+IClock&
+IdentifierProvider&
+```
+
+The controller remains non-copyable and non-movable.
+
+### 143.3 ActionProcessingResult
+
+The result structure carries:
+
+```cpp
+struct ActionProcessingResult final
+{
+    ActionProcessingStatus status{
+        ActionProcessingStatus::VALIDATION_ERROR
+    };
+
+    std::optional<OperationId> operation_id{};
+
+    std::vector<std::string> reason_codes{};
+};
+```
+
+The optional OperationId reflects that many processing outcomes occur before an Operation exists.
+
+### 143.4 OperationFactory interface
+
+```cpp
+static std::unique_ptr<Operation> create(
+    const OperationId& operation_id,
+    const ActionIntent& original_action_intent,
+    std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
+    std::shared_ptr<const runtime::common::ValidatedExpectedOutcome>
+        validated_expected_outcome);
+```
+
+The factory receives identity and request data, constructs the Operation, and returns ownership to RuntimeController.
+
+### 143.5 OperationRegistry registration contract
+
+Successful registration is represented by:
+
+```cpp
+REGISTERED
+```
+
+Ownership transfers only on this result.
+
+Other registration results preserve caller ownership and lead to an appropriate processing error result.
+
+### 143.6 Namespace corrections
+
+The following namespaces were reaffirmed:
+
+- `ActionIntent` belongs to `runtime`.
+- `ValidatedAction` belongs to `runtime::common`.
+- `ValidatedExpectedOutcome` belongs to `runtime::common`.
+- Warehouse types belong to `runtime::warehouse`.
+- Warehouse implementation files are under `simulated_environment`.
+
+These corrections must be preserved in future code blocks.
+
+## 144. Review, build and test evidence
+
+### 144.1 Build
+
+The human confirmed a successful clean build using:
+
+```bash
+bash temp.sh
+```
+
+The build included:
+
+- `runtime_controller.cpp`
+- The runtime static library
+- Compile-time test objects
+
+The build completed with:
+
+```text
+[100%] Built target tests
+```
+
+### 144.2 Interpretation
+
+The build confirms successful compilation and integration of the current implementation scope.
+
+It does not establish behavioral correctness.
+
+No behavioral, integration or end-to-end test execution is claimed for this session.
+
+### 144.3 Repository operation
+
+The project source was assembled and built locally by the human contributor.
+
+A Git commit or push for today's RuntimeController work was not separately confirmed in this session.
+
+## 145. Open issues and risks
+
+1. RuntimeController Part 4 remains incomplete.
+2. Event Logger responsibility boundary and append contract have not yet been designed.
+3. Event Append Cooldown Controller has not yet been designed.
+4. Exact Event schema and immutable fields remain to be agreed.
+5. EventId generation and uniqueness contract remain to be finalized.
+6. The append gateway's exact interface and result contract remain to be finalized.
+7. Atomic all-or-nothing append semantics require a concrete V1 implementation.
+8. Append cooldown admission, retry ordering and failure-recording behaviour remain unresolved.
+9. The system must define what happens when failure recording itself cannot be appended.
+10. Existing event-related interfaces in Operation Registry and Restriction Registry remain provisional and require alignment with the final shared gateway.
+11. The required append barrier must not be bypassed.
+12. A failed pre-execution append must not be misclassified as a confirmed executor failure.
+13. Recovery & Reconciliation remains a separate subsystem and must not be folded into the remaining Agent Action Processing implementation.
+14. Behavioral and end-to-end correctness remain unverified until the agreed testing phase.
+15. The frozen v0.2 documents remain authoritative; any genuine architectural defect must be handled through explicit change control.
+
+## 146. Next session checkpoint
+
+The RuntimeController pre-registration pipeline and Part 3 are complete to the current implementation scope.
+
+The latest clean build has been confirmed.
+
+RuntimeController Part 4 is paused because it requires the Event Logger's pre-execution append capability.
+
+The next session will begin with:
+
+**Event Logger — responsibility boundary and append contract.**
+
+The design discussion must establish, before implementation:
+
+- Event responsibility and immutable data.
+- Logical event domains and source identity.
+- EventId generation and uniqueness.
+- Append result contract.
+- Atomic all-or-nothing append.
+- V1 storage and ownership.
+- Shared append gateway.
+- Relationship between Event Logger and Event Append Cooldown Controller.
+- Retry identity and ordering.
+- Failure recording and failure-of-failure-recording semantics.
+
+The Event Append Cooldown Controller will then be designed against the agreed append contract.
+
+The project will proceed according to the governing motto:
+
+**Design discussion → frozen design decisions → implementation of those frozen design decisions.**
+
+No implementation should begin until the relevant design decisions have been discussed, accepted and frozen.
+
+After the event subsystem is implemented and compile-verified, return to RuntimeController Part 4 and complete the execution authorization, 
+executor coordination, verification and final result path.
+
+Recovery & Reconciliation remains separate. Behavioral testing remains deferred to the agreed final testing phase. README remains the final documentation task.
+
+The purpose of this checkpoint is to preserve the exact current state and prevent the next session from reopening settled decisions or 
+jumping ahead of the required design process.
+

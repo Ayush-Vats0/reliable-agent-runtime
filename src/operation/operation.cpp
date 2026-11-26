@@ -8,11 +8,21 @@
 namespace runtime
 {
    //Constructor
-   Operation::Operation(const OperationId& operation_id, std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
-   std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome)
-    : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), validated_action(std::move(validated_action)),
+   Operation::Operation(const OperationId& operation_id, const ActionIntent& original_action_intent, std::shared_ptr<const runtime::common::ValidatedAction>
+      validated_action, std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome)
+    : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), original_action_intent(original_action_intent), validated_action(std::move(validated_action)),
       validated_expected_outcome(std::move(validated_expected_outcome)), attempts()
+{
+    if (!original_action_intent.actionPayload())
     {
+        throw std::invalid_argument("Operation requires an original action payload");
+    }
+
+    if (!original_action_intent.expectedOutcome())
+    {
+        throw std::invalid_argument("Operation requires an original expected outcome");
+    }
+
     if (!this->validated_action)
     {
         throw std::invalid_argument("Operation requires a validated action");

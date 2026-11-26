@@ -32,6 +32,7 @@ add_library(runtime
     src/verification/verification_result.cpp
     src/simulated_environment/warehouse_environment_verifier.cpp
     src/execution/action_executor.cpp
+    src/runtime_controller/runtime_controller.cpp
 )
 
 target_include_directories(runtime

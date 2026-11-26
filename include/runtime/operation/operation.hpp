@@ -20,6 +20,7 @@
 #include "attempt_creation_authorization.hpp"
 #include "attempt_status_update_authorization.hpp"
 #include "operation_snapshot.hpp"
+#include "runtime/common/action_intent.hpp"
 
 namespace runtime
 {
@@ -36,6 +37,9 @@ private:
     OperationId operation_id;
     LifecycleState lifecycle_state;
 
+    // Operation-owned immutable request.
+    ActionIntent original_action_intent;
+
     // Operation-owned validated request
     std::shared_ptr<const runtime::common::ValidatedAction> validated_action;
 
@@ -48,7 +52,8 @@ private:
     bool isLifecycleTransitionPermitted(LifecycleState current_state, LifecycleState requested_state) const;
 
     // OperationFactory is the sole creator of Operation.
-    explicit Operation(const OperationId& operation_id, std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
+    explicit Operation(const OperationId& operation_id, const ActionIntent& original_action_intent,
+    std::shared_ptr<const runtime::common::ValidatedAction> validated_action,
     std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome);
 
     friend class OperationFactory;
@@ -63,6 +68,9 @@ public:
     Operation& operator=(Operation&&) = delete;
 
     // Read-only accessors
+    [[nodiscard]]
+    const ActionIntent& getOriginalActionIntent() const noexcept;
+
     const OperationId& getOperationId() const;
 
     LifecycleState getLifecycleState() const;

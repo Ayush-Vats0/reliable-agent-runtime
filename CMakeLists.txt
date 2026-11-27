@@ -33,6 +33,10 @@ add_library(runtime
     src/simulated_environment/warehouse_environment_verifier.cpp
     src/execution/action_executor.cpp
     src/runtime_controller/runtime_controller.cpp
+    src/event_logger/event_data_comparison.cpp
+    src/event_logger/in_memory_event_storage.cpp
+    src/event_logger/global_cooldown_controller.cpp
+    src/event_logger/event_logger.cpp
 )
 
 target_include_directories(runtime

@@ -1,0 +1,71 @@
+#ifndef EVENT_STATUSES_HPP
+#define EVENT_STATUSES_HPP
+
+namespace runtime
+{
+
+enum class EventCompletionStatus
+{
+    NOT_FOUND,
+    PENDING,
+    APPENDED,
+    OUTCOME_UNKNOWN
+};
+
+enum class EventSubmissionStatus
+{
+    QUEUED,
+    ALREADY_QUEUED,
+    ALREADY_APPENDED,
+    INVALID_EVENT,
+    EVENT_ID_CONFLICT,
+    SUBMISSION_FAILED
+};
+
+enum class EventAppendAttemptStatus
+{
+    NO_PENDING_EVENT,
+    REJECTED_COOLDOWN,
+    APPENDED,
+    APPEND_FAILED,
+    OUTCOME_UNKNOWN,
+    HEAD_UNRESOLVED,
+    EVENT_ID_CONFLICT,
+    SEQUENCE_CONFLICT,
+    SEQUENCE_EXHAUSTED,
+    INVALID_EVENT
+};
+
+enum class StorageAppendStatus
+{
+    COMMITTED,
+    ALREADY_COMMITTED,
+    DEFINITELY_NOT_COMMITTED,
+    OUTCOME_UNKNOWN,
+    EVENT_ID_CONFLICT,
+    SEQUENCE_CONFLICT,
+    INVALID_RECORD
+};
+
+enum class StoredEventStatus
+{
+    PRESENT_MATCHING,
+    PRESENT_CONFLICTING,
+    ABSENT,
+    UNKNOWN
+};
+
+enum class EventReconciliationStatus
+{
+    NO_PENDING_EVENT,
+    HEAD_NOT_UNRESOLVED,
+    RECONCILED_APPENDED,
+    REQUEUED,
+    OUTCOME_UNKNOWN,
+    EVENT_ID_CONFLICT,
+    LOGGER_STATE_ERROR
+};
+
+} // namespace runtime
+
+#endif // EVENT_STATUSES_HPP

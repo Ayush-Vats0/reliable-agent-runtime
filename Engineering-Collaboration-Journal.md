@@ -7907,3 +7907,289 @@ Recovery & Reconciliation remains separate. Behavioral testing remains deferred 
 The purpose of this checkpoint is to preserve the exact current state and prevent the next session from reopening settled decisions or 
 jumping ahead of the required design process.
 
+---
+
+## 147. Event Logger — EL-I4.6 Reconciliation: Implementation Review, Corrections and Build Confirmation
+
+**Date:** 27 November 2026 
+**Checkpoint:** 18:13:18 IST (UTC+05:30)
+**Previous checkpoint:** 16:18 IST
+**Repository:** `reliable-agent-runtime` 
+**Language:** C++17
+**Platform:** Ubuntu 24.04 / WSL2 
+**Implementation file:** `src/event_logger/event_logger.cpp`
+
+### 147.1 Human → AI: compiler feedback and reconciliation implementation
+
+During implementation of EL-I4.6 — Reconciliation, the human encountered compiler errors in `src/event_logger/event_logger.cpp`.
+
+The first reported issue concerned the reconciliation query. The implementation attempted to call:
+
+```cpp
+storage_.query(event_id)
+```
+
+However, the actual current storage interface was:
+
+```cpp
+virtual StoredEventQueryResult query(
+    const PendingEvent& expected_event
+) const = 0;
+```
+
+The query therefore required the expected `PendingEvent`, not an `EventId`.
+
+A second compiler error concerned a lambda capture. The lambda captured `event_id` but referenced `entry` in its body.
+
+The human supplied the compiler feedback and requested a complete source review and corrected replacement of `event_logger.cpp`, 
+rather than limiting the work to the immediate compiler errors.
+
+The review was intended to identify any additional correctness or consistency issues before EL-I4.6 was considered complete.
+
+### 147.2 AI → Human: interface correction and initial diagnosis
+
+The storage query was corrected to use the actual interface:
+
+```cpp
+storage_.query(entry.getEvent())
+```
+
+This follows the current `IEventStorage` contract and supplies the complete expected event for reconciliation.
+
+The lambda capture was corrected from:
+
+```cpp
+[this, &event_id]()
+```
+
+to:
+
+```cpp
+[this, &entry]()
+```
+
+The correction addressed the compiler's capture error and ensured that the lambda referenced the entry it was intended to reconcile.
+
+The current source headers and compiler output were treated as authoritative. 
+An older interface description was not allowed to override the actual implemented contract.
+
+### 147.3 AI → Human: complete source review
+
+The complete `event_logger.cpp` was reviewed for reconciliation correctness, state consistency, sequence handling, idempotency and FIFO behaviour.
+
+The review identified several points that required correction or explicit preservation.
+
+#### A. Exact internal state must govern reconciliation
+
+The public completion-status interface conservatively maps more than one internal condition to `OUTCOME_UNKNOWN`.
+
+In particular, both:
+
+```cpp
+EventLoggerEntryState::OUTCOME_UNKNOWN
+```
+
+and:
+
+```cpp
+EventLoggerEntryState::CONFLICT_BLOCKED
+```
+
+may be represented through the same public completion-status value.
+
+That public status is therefore insufficient to determine whether reconciliation is permitted.
+
+`reconcileHead()` must inspect the exact internal entry state and proceed only when the head is:
+
+```cpp
+EventLoggerEntryState::OUTCOME_UNKNOWN
+```
+
+A conflict-blocked entry must not be treated as an ordinary uncertain append that can be resolved through the same reconciliation path.
+
+This preserves the distinction between uncertainty and a known conflict.
+
+#### B. Successful commitment without an authoritative sequence
+
+A storage response may indicate that an event was committed while failing to provide the authoritative stored sequence required by Logger bookkeeping.
+
+The Logger cannot safely finalize such a result without the sequence.
+
+The response must not be converted into a definite append failure merely because the sequence is missing. The event may already exist in storage.
+
+The corrected handling preserves the entry as `OUTCOME_UNKNOWN` and requires reconciliation.
+
+This avoids:
+- Incorrectly activating failure handling for a potentially successful append.
+- Removing an event from the FIFO without sufficient evidence.
+- Advancing the Logger's sequence state without an authoritative result.
+- Creating a new candidate that could conflict with the original committed record.
+
+#### C. Idempotent commitment and original sequence
+
+An `ALREADY_COMMITTED` response must represent the same Event ID and event content as the expected event.
+
+Storage must return the original authoritative sequence associated with that committed record.
+
+The Logger must not assign a new sequence merely because the same event is being reconciled or retried.
+
+This preserves event identity and idempotency across uncertain outcomes.
+
+#### D. Candidate record retention
+
+The candidate `EventRecord` must be retained across retries and reconciliation.
+
+The candidate contains the event's assigned sequence and must not be recreated with a different sequence after an uncertain storage outcome.
+
+Reconciliation is an evidence-gathering operation. It must not create a new event or perform a new append.
+
+#### E. Authoritative absence
+
+When storage establishes that the expected event is definitely absent, the entry may return to the queued state for later processing.
+
+The existing candidate record must be retained.
+
+The reconciliation operation itself does not append the event. A later explicit processing step may attempt the append using the same candidate.
+
+#### F. Conflict handling
+
+If storage establishes that the Event ID exists with different content, the entry must remain conflict-blocked.
+
+A conflicting record is not a successful idempotent append and must not be removed from the FIFO as though the expected event had been committed.
+
+The conflict requires explicit handling rather than an automatic new append.
+
+#### G. Sequence consistency
+
+The Logger remains responsible for assigning candidate sequence numbers and maintaining its sequence policy.
+
+Sequence advancement occurs only after confirmed commitment.
+
+An uncertain outcome must not advance the sequence counter merely because a candidate record was created or submitted.
+
+The existing sequence-exhaustion behaviour must also remain intact: the maximum `std::uint64_t` sequence may be used once, 
+after which the Logger must prevent wraparound.
+
+### 147.4 Human → AI: request for a complete corrected source
+
+The human requested the complete corrected `event_logger.cpp` after the review.
+
+The requirement was to provide a full replacement suitable for manual assembly, rather than a collection of isolated patches.
+
+This was consistent with the established project workflow:
+
+- Review the current implementation and interfaces.
+- Identify correctness issues.
+- Provide the complete corrected source.
+- Allow the human to assemble and compile it.
+- Record build evidence only after the human confirms the result.
+
+### 147.5 Joint engineering outcome: corrected reconciliation implementation
+
+A complete replacement for:
+
+```text
+src/event_logger/event_logger.cpp
+```
+
+was provided for manual assembly.
+
+The replacement incorporated the following corrections and preserved behaviours:
+
+1. The reconciliation lambda captures `entry` correctly.
+2. The storage query uses `entry.getEvent()` and the actual `PendingEvent` interface.
+3. Reconciliation is permitted only for the exact internal `OUTCOME_UNKNOWN` state.
+4. A successful append response without the required authoritative sequence is handled conservatively as an uncertain outcome.
+5. The existing candidate record and sequence are retained across retry and reconciliation.
+6. Matching committed storage records resolve the uncertain outcome using the authoritative stored sequence.
+7. Authoritative absence returns the entry to the queued state without performing an append inside reconciliation.
+8. Conflicting storage records remain blocked.
+9. The global FIFO remains ordered; later entries do not overtake the unresolved head.
+10. Sequence advancement remains tied to confirmed commitment.
+11. Sequence exhaustion remains protected against integer wraparound.
+12. Storage exceptions continue to be treated conservatively as uncertain outcomes rather than assumed failures.
+
+The corrected implementation maintained the established Event Logger responsibility boundary: the Logger coordinates append processing 
+and reconciliation, while storage provides authoritative commitment and query results.
+
+### 147.6 Human decision / clarification: implementation accepted for build verification
+
+The human replaced the complete source file with the corrected implementation.
+
+The human then reported:
+
+> Build was successful!
+
+This confirmed that the corrected source compiled and integrated with the current project interfaces.
+
+### 147.7 Build evidence and implementation status
+
+The following status is supported by the human's confirmation:
+
+| Item | Status |
+|---|---|
+| EL-I4.5 — FIFO append processing | Build-confirmed |
+| EL-I4.6 — Reconciliation | Build-confirmed |
+| `event_logger.cpp` corrected replacement | Assembled by human |
+| Compilation and linking | Successful, as reported by human |
+| Behavioral tests | Not run |
+| Integration tests | Not run |
+| End-to-end tests | Not run |
+| Git commit | Not yet confirmed |
+| Git push | Not yet confirmed |
+
+The successful build establishes source and interface compatibility for the compiled implementation.
+
+It does not establish behavioral correctness under runtime conditions. Behavioral testing remains deferred to the agreed final testing phase.
+
+The human stated that they would commit the code meanwhile. No commit or push result was separately confirmed in this checkpoint.
+
+### 147.8 Learning record
+
+- A compiler error can expose an interface mismatch, not merely a local syntax problem. The actual current header must be checked before correcting the call.
+- A lambda must capture the local objects referenced by its body. Capturing a related identifier does not make another local variable available.
+- Public status values may intentionally collapse several internal states for conservative reporting. 
+  Internal state transitions must use the exact state required by the operation.
+- `OUTCOME_UNKNOWN` means the system lacks sufficient evidence to determine commitment. It must not be treated as definite failure or as permission to append again.
+- A successful storage response is not sufficient for final Logger bookkeeping if the authoritative sequence is missing.
+- Idempotency requires the same event identity and content, together with the original committed sequence.
+- Reconciliation queries existing storage state. It does not create a replacement event or append the candidate itself.
+- Candidate retention is essential when the outcome of an append is uncertain. Recreating the candidate could change its sequence and undermine idempotency.
+- FIFO ordering is a correctness property. An unresolved head must not be bypassed by later events.
+- A successful build confirms compilation and linking, not runtime behaviour or correctness.
+
+### 147.9 Next action — EL-I4.7
+
+The next session begins with:
+
+**EL-I4.7 — Completion Status and Append-Processing Consistency Review**
+
+The review will examine the build-confirmed `event_logger.cpp` against the current headers and frozen Event Logger design.
+
+The review will cover:
+
+1. Public completion status versus internal entry states.
+2. Append result and status mappings.
+3. `ALREADY_COMMITTED` semantics.
+4. Candidate creation, retention and cleanup.
+5. FIFO head removal conditions.
+6. Sequence advancement and exhaustion.
+7. Consistency between `processNext()` and `reconcileHead()`.
+8. Consistency between append outcomes, completion reporting and internal entry state.
+
+EL-I5 — Restriction Registry adaptation will not begin until EL-I4.7 has been reviewed and accepted.
+
+The remaining Event Logger implementation sequence is:
+
+- **EL-I4.7:** Completion and append-processing consistency review.
+- **EL-I5:** Restriction Registry adaptation to the submission and completion interfaces.
+- **EL-I6:** RuntimeController integration and the pre-execution append barrier.
+- **EL-I7:** Event Viewer V1 — Live Logs and Historical Records.
+
+Behavioral testing remains deferred. README remains the final documentation task.
+
+The governing engineering process remains:
+
+**Design discussion → frozen design decisions → implementation of those frozen design decisions.**
+
+This entry records EL-I4.6 as build-confirmed while preserving the distinction between compilation evidence and behavioral verification.

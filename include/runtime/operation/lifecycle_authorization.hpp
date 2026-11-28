@@ -3,46 +3,50 @@
 
 #include "operation_id.hpp"
 #include "lifecycle_state.hpp"
+#include "operation_failure_kind.hpp"
+
+#include <optional>
+#include <string>
 
 namespace runtime
 {
 
 class RuntimeController;
+class Operation;
 
 class LifecycleAuthorization
 {
 private:
 
-    // Authorization is bound to one Operation and one exact transition.
     OperationId operation_id;
     LifecycleState expected_state;
     LifecycleState requested_state;
 
-    // Only RuntimeController can create authorization tokens.
-    LifecycleAuthorization(const OperationId& operation_id, LifecycleState expected_state, LifecycleState requested_state);
+    std::optional<OperationFailureKind> failure_kind;
+    std::optional<std::string> failure_detail;
+
+    LifecycleAuthorization(const OperationId& operation_id, LifecycleState expected_state, LifecycleState requested_state,
+        std::optional<OperationFailureKind> failure_kind = std::nullopt, std::optional<std::string> failure_detail = std::nullopt
+    );
 
     friend class RuntimeController;
+    friend class Operation;
 
-    // Prevents authorization reuse.
     bool consumed;
 
 public:
 
-    // Authorization tokens cannot be copied or moved.
     LifecycleAuthorization(const LifecycleAuthorization&) = delete;
     LifecycleAuthorization& operator=(const LifecycleAuthorization&) = delete;
 
     LifecycleAuthorization(LifecycleAuthorization&&) = delete;
     LifecycleAuthorization& operator=(LifecycleAuthorization&&) = delete;
 
-    // Read-only authorization data.
     const OperationId& getOperationId() const;
     LifecycleState getExpectedState() const;
     LifecycleState getRequestedState() const;
 
-    // Consumes the token exactly once.
     bool tryConsume();
-
 };
 
 }

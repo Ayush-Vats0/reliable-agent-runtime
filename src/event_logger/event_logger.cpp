@@ -11,13 +11,9 @@
 namespace runtime
 {
 
-EventLogger::EventLogger(
-    IEventStorage& storage,
-    ICooldownController& cooldown_controller,
+EventLogger::EventLogger(IEventStorage& storage, ICooldownController& cooldown_controller,
     IEventIdProvider& event_id_provider) noexcept
-    : storage_(storage),
-      cooldown_controller_(cooldown_controller),
-      event_id_provider_(event_id_provider)
+    : storage_(storage), cooldown_controller_(cooldown_controller), event_id_provider_(event_id_provider)
 {
 }
 
@@ -25,14 +21,9 @@ PendingEvent EventLogger::createEvent(EventData data)
 {
     EventId event_id = event_id_provider_.nextEventId();
 
-    const EventTimestamp timestamp{
-        std::chrono::system_clock::now()
-    };
+    const EventTimestamp timestamp{std::chrono::system_clock::now()};
 
-    return PendingEvent(
-        std::move(event_id),
-        timestamp,
-        std::move(data));
+    return PendingEvent(std::move(event_id), timestamp, std::move(data));
 }
 
 bool EventLogger::isValidEventData(const EventData& data) const noexcept
@@ -58,58 +49,36 @@ bool EventLogger::isValidEventData(const EventData& data) const noexcept
         return false;
     }
 
-    return
-        std::holds_alternative<RestrictionRegisteredEvent>(
-            data.payload)
-        ||
-        std::holds_alternative<RestrictionReleasedEvent>(
-            data.payload)
-        ||
-        std::holds_alternative<RestrictionExpiredEvent>(
-            data.payload);
+    return std::holds_alternative<RestrictionRegisteredEvent> (data.payload) || std::holds_alternative<RestrictionReleasedEvent>(data.payload)
+        || std::holds_alternative<RestrictionExpiredEvent> (data.payload);
 }
 
-EventSubmissionResult EventLogger::submit(
-    const PendingEvent& event)
+EventSubmissionResult EventLogger::submit(const PendingEvent& event)
 {
     if (!isValidEventData(event.getData()))
     {
-        return EventSubmissionResult{
-            EventSubmissionStatus::INVALID_EVENT
-        };
+        return EventSubmissionResult{EventSubmissionStatus::INVALID_EVENT};
     }
 
-    const std::string event_id{
-        event.getEventId().getValue()
-    };
+    const std::string event_id{event.getEventId().getValue()};
 
     const auto existing_entry = entries_.find(event_id);
 
     if (existing_entry != entries_.end())
     {
-        const EventLoggerEntry& entry =
-            existing_entry->second;
+        const EventLoggerEntry& entry = existing_entry->second;
 
-        if (!pendingEventContentEquals(
-                entry.getEvent(),
-                event))
+        if (!pendingEventContentEquals(entry.getEvent(), event))
         {
-            return EventSubmissionResult{
-                EventSubmissionStatus::EVENT_ID_CONFLICT
-            };
+            return EventSubmissionResult{EventSubmissionStatus::EVENT_ID_CONFLICT};
         }
 
-        if (entry.getState()
-            == EventLoggerEntryState::APPENDED)
+        if (entry.getState() == EventLoggerEntryState::APPENDED)
         {
-            return EventSubmissionResult{
-                EventSubmissionStatus::ALREADY_APPENDED
-            };
+            return EventSubmissionResult{EventSubmissionStatus::ALREADY_APPENDED};
         }
 
-        return EventSubmissionResult{
-            EventSubmissionStatus::ALREADY_QUEUED
-        };
+        return EventSubmissionResult{EventSubmissionStatus::ALREADY_QUEUED};
     }
 
     /*
@@ -123,8 +92,7 @@ EventSubmissionResult EventLogger::submit(
 
     try
     {
-        const auto insertion_result =
-            entries_.try_emplace(event_id, event);
+        const auto insertion_result =  entries_.try_emplace(event_id, event);
 
         if (!insertion_result.second)
         {
@@ -136,29 +104,19 @@ EventSubmissionResult EventLogger::submit(
              * so this should not occur in V1.
              */
 
-            const EventLoggerEntry& entry =
-                insertion_result.first->second;
+            const EventLoggerEntry& entry = insertion_result.first->second;
 
-            if (!pendingEventContentEquals(
-                    entry.getEvent(),
-                    event))
+            if (!pendingEventContentEquals(entry.getEvent(), event))
             {
-                return EventSubmissionResult{
-                    EventSubmissionStatus::EVENT_ID_CONFLICT
-                };
+                return EventSubmissionResult{EventSubmissionStatus::EVENT_ID_CONFLICT};
             }
 
-            if (entry.getState()
-                == EventLoggerEntryState::APPENDED)
+            if (entry.getState() == EventLoggerEntryState::APPENDED)
             {
-                return EventSubmissionResult{
-                    EventSubmissionStatus::ALREADY_APPENDED
-                };
+                return EventSubmissionResult{EventSubmissionStatus::ALREADY_APPENDED};
             }
 
-            return EventSubmissionResult{
-                EventSubmissionStatus::ALREADY_QUEUED
-            };
+            return EventSubmissionResult{EventSubmissionStatus::ALREADY_QUEUED};
         }
 
         inserted_entry = insertion_result.first;
@@ -170,9 +128,7 @@ EventSubmissionResult EventLogger::submit(
          * No FIFO entry has been added.
          */
 
-        return EventSubmissionResult{
-            EventSubmissionStatus::SUBMISSION_FAILED
-        };
+        return EventSubmissionResult{EventSubmissionStatus::SUBMISSION_FAILED};
     }
 
     /*
@@ -190,21 +146,15 @@ EventSubmissionResult EventLogger::submit(
     {
         entries_.erase(inserted_entry);
 
-        return EventSubmissionResult{
-            EventSubmissionStatus::SUBMISSION_FAILED
-        };
+        return EventSubmissionResult{EventSubmissionStatus::SUBMISSION_FAILED};
     }
 
-    return EventSubmissionResult{
-        EventSubmissionStatus::QUEUED
-    };
+    return EventSubmissionResult{EventSubmissionStatus::QUEUED};
 }
 
-EventCompletionStatus EventLogger::getCompletionStatus(
-    const EventId& event_id) const
+EventCompletionStatus EventLogger::getCompletionStatus(const EventId& event_id) const
 {
-    const auto entry_iterator =
-        entries_.find(event_id.getValue());
+    const auto entry_iterator = entries_.find(event_id.getValue());
 
     if (entry_iterator == entries_.end())
     {
@@ -246,32 +196,24 @@ EventCompletionStatus EventLogger::getCompletionStatus(
     return EventCompletionStatus::OUTCOME_UNKNOWN;
 }
 
-EventAppendAttemptResult EventLogger::processNext(
-    MonotonicTimePoint now)
+EventAppendAttemptResult EventLogger::processNext(MonotonicTimePoint now)
 {
     if (pending_fifo_.empty())
     {
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::NO_PENDING_EVENT
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::NO_PENDING_EVENT};
     }
 
-    const std::string& head_event_id =
-        pending_fifo_.front();
+    const std::string& head_event_id = pending_fifo_.front();
 
-    auto entry_iterator =
-        entries_.find(head_event_id);
+    auto entry_iterator = entries_.find(head_event_id);
 
     if (entry_iterator == entries_.end())
     {
         // Internal FIFO/index inconsistency.
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::HEAD_UNRESOLVED
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::HEAD_UNRESOLVED};
     }
 
-    EventLoggerEntry& entry =
-        entry_iterator->second;
+    EventLoggerEntry& entry = entry_iterator->second;
 
     switch (entry.getState())
     {
@@ -285,9 +227,7 @@ EventAppendAttemptResult EventLogger::processNext(
              * as a fresh append.
              */
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::HEAD_UNRESOLVED
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::HEAD_UNRESOLVED};
         }
 
         case EventLoggerEntryState::QUEUED:
@@ -296,52 +236,37 @@ EventAppendAttemptResult EventLogger::processNext(
 
     if (!cooldown_controller_.isAttemptPermitted(now))
     {
-        entry.setLastAttemptStatus(
-            EventAppendAttemptStatus::REJECTED_COOLDOWN);
+        entry.setLastAttemptStatus(EventAppendAttemptStatus::REJECTED_COOLDOWN);
 
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::REJECTED_COOLDOWN
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::REJECTED_COOLDOWN};
     }
 
     if (sequence_exhausted_)
     {
-        entry.setLastAttemptStatus(
-            EventAppendAttemptStatus::SEQUENCE_EXHAUSTED);
+        entry.setLastAttemptStatus(EventAppendAttemptStatus::SEQUENCE_EXHAUSTED);
 
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::SEQUENCE_EXHAUSTED
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::SEQUENCE_EXHAUSTED};
     }
 
     if (!entry.hasCandidateRecord())
     {
-        entry.ensureCandidateRecord(
-            next_append_sequence_);
+        entry.ensureCandidateRecord(next_append_sequence_);
     }
 
-    const EventRecord* candidate_ptr =
-        entry.getCandidateRecord();
+    const EventRecord* candidate_ptr = entry.getCandidateRecord();
 
     if (candidate_ptr == nullptr)
     {
-        entry.setState(
-            EventLoggerEntryState::QUEUED);
+        entry.setState(EventLoggerEntryState::QUEUED);
 
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::HEAD_UNRESOLVED
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::HEAD_UNRESOLVED};
     }
 
-    const EventRecord& candidate =
-        *candidate_ptr;
+    const EventRecord& candidate = *candidate_ptr;
 
-    entry.setState(
-        EventLoggerEntryState::APPENDING);
+    entry.setState(EventLoggerEntryState::APPENDING);
 
-    StorageAppendResult append_result{
-        StorageAppendStatus::OUTCOME_UNKNOWN
-    };
+    StorageAppendResult append_result{StorageAppendStatus::OUTCOME_UNKNOWN};
 
     try
     {
@@ -354,15 +279,11 @@ EventAppendAttemptResult EventLogger::processNext(
          * failed to commit.
          */
 
-        entry.setState(
-            EventLoggerEntryState::OUTCOME_UNKNOWN);
+        entry.setState(EventLoggerEntryState::OUTCOME_UNKNOWN);
 
-        entry.setLastAttemptStatus(
-            EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+        entry.setLastAttemptStatus(EventAppendAttemptStatus::OUTCOME_UNKNOWN);
 
-        return EventAppendAttemptResult{
-            EventAppendAttemptStatus::OUTCOME_UNKNOWN
-        };
+        return EventAppendAttemptResult{EventAppendAttemptStatus::OUTCOME_UNKNOWN};
     }
 
     switch (append_result.status)
@@ -380,25 +301,16 @@ EventAppendAttemptResult EventLogger::processNext(
                  * Reconciliation must query storage.
                  */
 
-                entry.setState(
-                    EventLoggerEntryState::OUTCOME_UNKNOWN);
+                entry.setState(EventLoggerEntryState::OUTCOME_UNKNOWN);
 
-                entry.setLastAttemptStatus(
-                    EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+                entry.setLastAttemptStatus(EventAppendAttemptStatus::OUTCOME_UNKNOWN);
 
-                return EventAppendAttemptResult{
-                    EventAppendAttemptStatus::OUTCOME_UNKNOWN
-                };
+                return EventAppendAttemptResult{EventAppendAttemptStatus::OUTCOME_UNKNOWN};
             }
 
-            const std::uint64_t stored_sequence =
-                append_result.stored_sequence.value();
+            const std::uint64_t stored_sequence = append_result.stored_sequence.value();
 
-            if (append_result.status
-                    == StorageAppendStatus::COMMITTED
-                &&
-                stored_sequence
-                    != candidate.getAppendSequence())
+            if (append_result.status == StorageAppendStatus::COMMITTED && stored_sequence != candidate.getAppendSequence())
             {
                 /*
                  * Storage reported a new commit with a
@@ -409,15 +321,11 @@ EventAppendAttemptResult EventLogger::processNext(
                  * as a confirmed non-commit.
                  */
 
-                entry.setState(
-                    EventLoggerEntryState::OUTCOME_UNKNOWN);
+                entry.setState(EventLoggerEntryState::OUTCOME_UNKNOWN);
 
-                entry.setLastAttemptStatus(
-                    EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+                entry.setLastAttemptStatus(EventAppendAttemptStatus::OUTCOME_UNKNOWN);
 
-                return EventAppendAttemptResult{
-                    EventAppendAttemptStatus::OUTCOME_UNKNOWN
-                };
+                return EventAppendAttemptResult{EventAppendAttemptStatus::OUTCOME_UNKNOWN};
             }
 
             /*
@@ -425,44 +333,24 @@ EventAppendAttemptResult EventLogger::processNext(
              * confirmed stored sequence.
              */
 
-            if (stored_sequence
-                == std::numeric_limits<std::uint64_t>::max())
-            {
-                sequence_exhausted_ = true;
-            }
-            else
-            {
-                const std::uint64_t following_sequence =
-                    stored_sequence + 1;
+            entry.setState(EventLoggerEntryState::APPENDED);
 
-                if (following_sequence
-                    > next_append_sequence_)
-                {
-                    next_append_sequence_ =
-                        following_sequence;
-                }
-            }
+            synchronizeSequenceAfterCommit(stored_sequence);
 
-            entry.setState(
-                EventLoggerEntryState::APPENDED);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::APPENDED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::APPENDED);
+            entry.clearCandidateRecord();
 
             pending_fifo_.pop_front();
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::APPENDED
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::APPENDED};
         }
 
         case StorageAppendStatus::DEFINITELY_NOT_COMMITTED:
         {
-            entry.setState(
-                EventLoggerEntryState::QUEUED);
+            entry.setState(EventLoggerEntryState::QUEUED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::APPEND_FAILED);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::APPEND_FAILED);
 
             cooldown_controller_.activate(now);
 
@@ -470,65 +358,47 @@ EventAppendAttemptResult EventLogger::processNext(
              * Keep the FIFO head and its candidate record.
              */
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::APPEND_FAILED
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::APPEND_FAILED};
         }
 
         case StorageAppendStatus::OUTCOME_UNKNOWN:
         {
-            entry.setState(
-                EventLoggerEntryState::OUTCOME_UNKNOWN);
+            entry.setState(EventLoggerEntryState::OUTCOME_UNKNOWN);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::OUTCOME_UNKNOWN);
 
             /*
              * Keep the FIFO head and candidate sequence.
              */
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::OUTCOME_UNKNOWN
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::OUTCOME_UNKNOWN};
         }
 
         case StorageAppendStatus::EVENT_ID_CONFLICT:
         {
-            entry.setState(
-                EventLoggerEntryState::CONFLICT_BLOCKED);
+            entry.setState(EventLoggerEntryState::CONFLICT_BLOCKED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::EVENT_ID_CONFLICT);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::EVENT_ID_CONFLICT);
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::EVENT_ID_CONFLICT
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::EVENT_ID_CONFLICT};
         }
 
         case StorageAppendStatus::SEQUENCE_CONFLICT:
         {
-            entry.setState(
-                EventLoggerEntryState::CONFLICT_BLOCKED);
+            entry.setState(EventLoggerEntryState::CONFLICT_BLOCKED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::SEQUENCE_CONFLICT);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::SEQUENCE_CONFLICT);
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::SEQUENCE_CONFLICT
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::SEQUENCE_CONFLICT};
         }
 
         case StorageAppendStatus::INVALID_RECORD:
         {
-            entry.setState(
-                EventLoggerEntryState::CONFLICT_BLOCKED);
+            entry.setState(EventLoggerEntryState::CONFLICT_BLOCKED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::INVALID_EVENT);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::INVALID_EVENT);
 
-            return EventAppendAttemptResult{
-                EventAppendAttemptStatus::INVALID_EVENT
-            };
+            return EventAppendAttemptResult{EventAppendAttemptStatus::INVALID_EVENT};
         }
     }
 
@@ -536,22 +406,16 @@ EventAppendAttemptResult EventLogger::processNext(
      * Defensive fallback for an unexpected result.
      */
 
-    entry.setState(
-        EventLoggerEntryState::OUTCOME_UNKNOWN);
+    entry.setState(EventLoggerEntryState::OUTCOME_UNKNOWN);
 
-    entry.setLastAttemptStatus(
-        EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+    entry.setLastAttemptStatus(EventAppendAttemptStatus::OUTCOME_UNKNOWN);
 
-    return EventAppendAttemptResult{
-        EventAppendAttemptStatus::OUTCOME_UNKNOWN
-    };
+    return EventAppendAttemptResult{EventAppendAttemptStatus::OUTCOME_UNKNOWN};
 }
 
-void EventLogger::synchronizeSequenceAfterCommit(
-    std::uint64_t stored_sequence) noexcept
+void EventLogger::synchronizeSequenceAfterCommit(std::uint64_t stored_sequence) noexcept
 {
-    const std::uint64_t maximum_sequence =
-        std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t maximum_sequence = std::numeric_limits<std::uint64_t>::max();
 
     if (stored_sequence == maximum_sequence)
     {
@@ -559,11 +423,9 @@ void EventLogger::synchronizeSequenceAfterCommit(
         return;
     }
 
-    if (!sequence_exhausted_
-        && next_append_sequence_ <= stored_sequence)
+    if (!sequence_exhausted_ && next_append_sequence_ <= stored_sequence)
     {
-        next_append_sequence_ =
-            stored_sequence + 1;
+        next_append_sequence_ = stored_sequence + 1;
     }
 }
 
@@ -571,26 +433,19 @@ EventReconciliationResult EventLogger::reconcileHead()
 {
     if (pending_fifo_.empty())
     {
-        return EventReconciliationResult{
-            EventReconciliationStatus::NO_PENDING_EVENT
-        };
+        return EventReconciliationResult{EventReconciliationStatus::NO_PENDING_EVENT};
     }
 
-    const std::string& head_id =
-        pending_fifo_.front();
+    const std::string& head_id = pending_fifo_.front();
 
-    auto entry_it =
-        entries_.find(head_id);
+    auto entry_it = entries_.find(head_id);
 
     if (entry_it == entries_.end())
     {
-        return EventReconciliationResult{
-            EventReconciliationStatus::LOGGER_STATE_ERROR
-        };
+        return EventReconciliationResult{EventReconciliationStatus::LOGGER_STATE_ERROR};
     }
 
-    EventLoggerEntry& entry =
-        entry_it->second;
+    EventLoggerEntry& entry = entry_it->second;
 
     /*
      * Reconciliation is permitted only for the exact
@@ -601,12 +456,9 @@ EventReconciliationResult EventLogger::reconcileHead()
      * OUTCOME_UNKNOWN for external status reporting.
      */
 
-    if (entry.getState()
-        != EventLoggerEntryState::OUTCOME_UNKNOWN)
+    if (entry.getState() != EventLoggerEntryState::OUTCOME_UNKNOWN)
     {
-        return EventReconciliationResult{
-            EventReconciliationStatus::HEAD_NOT_UNRESOLVED
-        };
+        return EventReconciliationResult{EventReconciliationStatus::HEAD_NOT_UNRESOLVED};
     }
 
     /*
@@ -615,14 +467,11 @@ EventReconciliationResult EventLogger::reconcileHead()
      * stable across retries and reconciliation.
      */
 
-    const EventRecord* candidate_ptr =
-        entry.getCandidateRecord();
+    const EventRecord* candidate_ptr = entry.getCandidateRecord();
 
     if (candidate_ptr == nullptr)
     {
-        return EventReconciliationResult{
-            EventReconciliationStatus::LOGGER_STATE_ERROR
-        };
+        return EventReconciliationResult{EventReconciliationStatus::LOGGER_STATE_ERROR};
     }
 
     /*
@@ -631,19 +480,15 @@ EventReconciliationResult EventLogger::reconcileHead()
      * Storage query exceptions are treated as UNKNOWN.
      */
 
-    const StoredEventQueryResult query_result =
-        [this, &entry]() -> StoredEventQueryResult
+    const StoredEventQueryResult query_result = [this, &entry]() -> StoredEventQueryResult
         {
             try
             {
-                return storage_.query(
-                    entry.getEvent());
+                return storage_.query(entry.getEvent());
             }
             catch (...)
             {
-                return StoredEventQueryResult{
-                    StoredEventStatus::UNKNOWN
-                };
+                return StoredEventQueryResult{StoredEventStatus::UNKNOWN};
             }
         }();
 
@@ -653,79 +498,57 @@ EventReconciliationResult EventLogger::reconcileHead()
         {
             if (!query_result.record.has_value())
             {
-                return EventReconciliationResult{
-                    EventReconciliationStatus::OUTCOME_UNKNOWN
-                };
+                return EventReconciliationResult{EventReconciliationStatus::OUTCOME_UNKNOWN};
             }
 
-            const EventRecord& stored_record =
-                *query_result.record;
+            const EventRecord& stored_record = *query_result.record;
 
             /*
              * Verify the stored event content against
              * the canonical PendingEvent.
              */
 
-            if (!pendingEventContentEquals(
-                    entry.getEvent(),
-                    stored_record.getEvent()))
+            if (!pendingEventContentEquals(entry.getEvent(), stored_record.getEvent()))
             {
-                entry.setState(
-                    EventLoggerEntryState::CONFLICT_BLOCKED);
+                entry.setState(EventLoggerEntryState::CONFLICT_BLOCKED);
 
-                entry.setLastAttemptStatus(
-                    EventAppendAttemptStatus::EVENT_ID_CONFLICT);
+                entry.setLastAttemptStatus(EventAppendAttemptStatus::EVENT_ID_CONFLICT);
 
-                return EventReconciliationResult{
-                    EventReconciliationStatus::EVENT_ID_CONFLICT
-                };
+                return EventReconciliationResult{EventReconciliationStatus::EVENT_ID_CONFLICT};
             }
 
-            const std::uint64_t stored_sequence =
-                stored_record.getAppendSequence();
+            const std::uint64_t stored_sequence = stored_record.getAppendSequence();
 
             /*
              * Storage is authoritative for the
              * committed sequence.
              */
 
-            synchronizeSequenceAfterCommit(
-                stored_sequence);
+            synchronizeSequenceAfterCommit(stored_sequence);
 
-            entry.setState(
-                EventLoggerEntryState::APPENDED);
+            entry.setState(EventLoggerEntryState::APPENDED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::APPENDED);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::APPENDED);
 
             entry.clearCandidateRecord();
 
             pending_fifo_.pop_front();
 
-            return EventReconciliationResult{
-                EventReconciliationStatus::RECONCILED_APPENDED,
-                stored_sequence
-            };
+            return EventReconciliationResult{EventReconciliationStatus::RECONCILED_APPENDED, stored_sequence};
         }
 
         case StoredEventStatus::PRESENT_CONFLICTING:
         {
             if (!query_result.record.has_value())
             {
-                return EventReconciliationResult{
-                    EventReconciliationStatus::OUTCOME_UNKNOWN
-                };
+                return EventReconciliationResult{EventReconciliationStatus::OUTCOME_UNKNOWN};
             }
 
-            entry.setState(
-                EventLoggerEntryState::CONFLICT_BLOCKED);
+            entry.setState(EventLoggerEntryState::CONFLICT_BLOCKED);
 
-            entry.setLastAttemptStatus(
-                EventAppendAttemptStatus::EVENT_ID_CONFLICT);
+            entry.setLastAttemptStatus(EventAppendAttemptStatus::EVENT_ID_CONFLICT);
 
-            return EventReconciliationResult{
-                EventReconciliationStatus::EVENT_ID_CONFLICT
-            };
+            return EventReconciliationResult{EventReconciliationStatus::EVENT_ID_CONFLICT};
         }
 
         case StoredEventStatus::ABSENT:
@@ -741,12 +564,9 @@ EventReconciliationResult EventLogger::reconcileHead()
              * performs the retry.
              */
 
-            entry.setState(
-                EventLoggerEntryState::QUEUED);
+            entry.setState(EventLoggerEntryState::QUEUED);
 
-            return EventReconciliationResult{
-                EventReconciliationStatus::REQUEUED
-            };
+            return EventReconciliationResult{EventReconciliationStatus::REQUEUED};
         }
 
         case StoredEventStatus::UNKNOWN:
@@ -756,9 +576,7 @@ EventReconciliationResult EventLogger::reconcileHead()
              * the FIFO head and candidate record.
              */
 
-            return EventReconciliationResult{
-                EventReconciliationStatus::OUTCOME_UNKNOWN
-            };
+            return EventReconciliationResult{EventReconciliationStatus::OUTCOME_UNKNOWN};
         }
     }
 
@@ -766,9 +584,7 @@ EventReconciliationResult EventLogger::reconcileHead()
      * Defensive fallback for an unexpected query result.
      */
 
-    return EventReconciliationResult{
-        EventReconciliationStatus::OUTCOME_UNKNOWN
-    };
+    return EventReconciliationResult{EventReconciliationStatus::OUTCOME_UNKNOWN};
 }
 
 } // namespace runtime

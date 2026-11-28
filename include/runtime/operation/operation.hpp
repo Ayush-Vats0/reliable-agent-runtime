@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <vector>
 #include <memory>
+#include <string>
 
+#include "operation_failure_kind.hpp"
 #include "runtime/common/validated_action.hpp"
 #include "runtime/common/validated_expected_outcome.hpp"
 #include "operation_id.hpp"
@@ -36,6 +38,9 @@ private:
     // Operation identity and lifecycle data
     OperationId operation_id;
     LifecycleState lifecycle_state;
+
+    std::optional<OperationFailureKind> failure_kind;
+    std::optional<std::string> failure_detail;
 
     // Operation-owned immutable request.
     ActionIntent original_action_intent;
@@ -76,6 +81,10 @@ public:
     LifecycleState getLifecycleState() const;
 
     std::size_t getAttemptCount() const;
+
+    const std::optional<OperationFailureKind>& getFailureKind() const noexcept;
+
+    const std::optional<std::string>& getFailureDetail() const noexcept;
 
     // Read-only access to the Operation's validated request
     const std::shared_ptr<const runtime::common::ValidatedAction>& getValidatedAction() const;

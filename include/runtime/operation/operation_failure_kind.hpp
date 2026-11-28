@@ -1,0 +1,15 @@
+#ifndef OPERATION_FAILURE_KIND_HPP
+#define OPERATION_FAILURE_KIND_HPP
+
+namespace runtime
+{
+
+enum class OperationFailureKind
+{
+    FINAL_CONSISTENCY_VALIDATION_FAILURE,
+    PRE_EXECUTION_EVENT_APPEND_FAILURE
+};
+
+}
+
+#endif

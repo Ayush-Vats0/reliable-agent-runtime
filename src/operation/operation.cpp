@@ -10,8 +10,9 @@ namespace runtime
    //Constructor
    Operation::Operation(const OperationId& operation_id, const ActionIntent& original_action_intent, std::shared_ptr<const runtime::common::ValidatedAction>
       validated_action, std::shared_ptr<const runtime::common::ValidatedExpectedOutcome> validated_expected_outcome)
-    : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), original_action_intent(original_action_intent), validated_action(std::move(validated_action)),
-      validated_expected_outcome(std::move(validated_expected_outcome)), attempts()
+    : operation_id(operation_id), lifecycle_state(LifecycleState::IDLE), failure_kind(std::nullopt), failure_detail(std::nullopt),
+      original_action_intent(original_action_intent), validated_action(std::move(validated_action)), validated_expected_outcome(std::move(validated_expected_outcome)),
+      attempts()
 {
     if (!original_action_intent.actionPayload())
     {
@@ -53,7 +54,7 @@ namespace runtime
                       return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
 
                  case LifecycleState::READY:
-                      return requested_state == LifecycleState::EXECUTING;
+                      return requested_state == LifecycleState::EXECUTING || requested_state == LifecycleState::FAILED;
 
                  case LifecycleState::EXECUTING:
                       return requested_state == LifecycleState::VERIFYING || requested_state == LifecycleState::RECONCILING;
@@ -62,9 +63,8 @@ namespace runtime
                       return requested_state == LifecycleState::COMPLETED || requested_state == LifecycleState::RECOVERING || requested_state == LifecycleState::FAILED;
 
                  case LifecycleState::RECONCILING:
-                      return requested_state == LifecycleState::COMPLETED ||
-                             requested_state == LifecycleState::RECOVERING ||
-                             requested_state == LifecycleState::UNRESOLVED;
+                      return requested_state == LifecycleState::COMPLETED || requested_state == LifecycleState::RECOVERING ||
+                      requested_state == LifecycleState::UNRESOLVED;
 
                  case LifecycleState::RECOVERING:
                       return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
@@ -81,8 +81,7 @@ namespace runtime
      }
 
     LifecycleTransitionResult Operation::tryTransitionLifecycleState(LifecycleAuthorization& authorization)
-    {
-
+{
     // Step 1: Consume authorization.
     // Every submitted token is consumed, even if validation fails.
     if (!authorization.tryConsume())
@@ -108,13 +107,60 @@ namespace runtime
         return LifecycleTransitionResult::INVALID_TRANSITION;
     }
 
-    // Step 5: Apply the authorized transition.
-    lifecycle_state = authorization.getRequestedState();
+    // Step 5: Validate failure context.
+    const bool requests_failure = authorization.getRequestedState() == LifecycleState::FAILED;
 
-    // Step 6: Report success.
-    return LifecycleTransitionResult::TRANSITIONED;
+    if (requests_failure)
+    {
+        if (!authorization.failure_kind.has_value() || !authorization.failure_detail.has_value() || authorization.failure_detail->empty())
+        {
+            return LifecycleTransitionResult::FAILURE_CONTEXT_REQUIRED;
+        }
+
+        // VALIDATING -> FAILED is reserved for final
+        // Runtime consistency validation failure.
+        if (lifecycle_state == LifecycleState::VALIDATING)
+        {
+            if (*authorization.failure_kind != OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE)
+            {
+                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+            }
+        }
+        // READY -> FAILED is reserved for failure of the
+        // required pre-execution event append.
+        else if (lifecycle_state == LifecycleState::READY)
+        {
+            if (*authorization.failure_kind != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE)
+            {
+                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+            }
+        }
+        else
+        {
+            return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+        }
+    }
+    else
+    {
+        if (authorization.failure_kind.has_value() || authorization.failure_detail.has_value())
+        {
+            return LifecycleTransitionResult::FAILURE_CONTEXT_NOT_ALLOWED;
+        }
     }
 
+    // Step 6: Store failure context only after all
+    // authorization and transition checks have passed.
+    if (requests_failure)
+    {
+        failure_kind = authorization.failure_kind;
+        failure_detail = std::move(authorization.failure_detail);
+    }
+
+    // Step 7: Apply the authorized transition.
+    lifecycle_state = authorization.getRequestedState();
+
+    return LifecycleTransitionResult::TRANSITIONED;
+}
 
     //Read Only Accessors
     const OperationId& Operation::getOperationId() const
@@ -125,6 +171,16 @@ namespace runtime
     LifecycleState Operation::getLifecycleState() const
     {
          return lifecycle_state;
+    }
+
+    const std::optional<OperationFailureKind>& Operation::getFailureKind() const noexcept
+    {
+         return failure_kind;
+    }
+
+    const std::optional<std::string>& Operation::getFailureDetail() const noexcept
+    {
+         return failure_detail;
     }
 
     std::size_t Operation::getAttemptCount() const
@@ -175,7 +231,9 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
            {
               operation_id,
               lifecycle_state,
-              {}
+              {},
+              failure_kind,
+              failure_detail
            };
 
            snapshot.attempts.reserve(attempts.size());
@@ -209,9 +267,11 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
           }
 
           // Step 4: Verify lifecycle eligibility.
-          if (lifecycle_state != LifecycleState::READY)
+          // The attempt must be associated while the Operation
+          // is still in VALIDATING, before it transitions to READY.
+          if (lifecycle_state != LifecycleState::VALIDATING)
           {
-             return AttemptCreationResult::OPERATION_NOT_READY;
+             return AttemptCreationResult::OPERATION_NOT_VALIDATING;
           }
 
           // Step 5: Verify expected attempt count.

@@ -198,6 +198,11 @@ namespace runtime
          return validated_expected_outcome;
     }
 
+    const ActionIntent& Operation::getOriginalActionIntent() const noexcept
+    {
+         return original_action_intent;
+    }
+
 /*
     Method	    |       Return type	     |                      Reason
 getOperationId()    |	const OperationId&   |     Avoids copying and prevents modification through the returned reference

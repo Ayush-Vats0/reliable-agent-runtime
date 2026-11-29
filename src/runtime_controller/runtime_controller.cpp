@@ -511,17 +511,30 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
-           // Retrieve the Operation after ownership transfer.
-            Operation* registered_operation = operation_registry_.findOperation(*operation_id);
+            // Retrieve the Operation after ownership transfer.
+            Operation* registered_operation = nullptr;
 
-            if (registered_operation == nullptr)
+            try
+            {
+                registered_operation = operation_registry_.findOperation(*operation_id);
+            }
+            catch (...)
             {
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("REGISTERED_OPERATION_NOT_FOUND");
+                result.reason_codes.push_back("REGISTERED_OPERATION_LOOKUP_EXCEPTION");
 
                 return result;
-            }
+           }
+
+           if (registered_operation == nullptr)
+           {
+               result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+               result.reason_codes.push_back("REGISTERED_OPERATION_NOT_FOUND");
+
+               return result;
+           }
 
             // Verify that Registry lookup returned the expected Operation.
             if (registered_operation->getOperationId() != *operation_id)
@@ -541,15 +554,16 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                 result.reason_codes.push_back(reason_code);
 
-                if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
-                {
-                    result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_NOT_APPLICABLE");
-
-                    return result;
-                }
-
                 try
                 {
+
+                    if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+                    {
+                        result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_NOT_APPLICABLE");
+
+                        return result;
+                    }
+
                     LifecycleAuthorization failure_authorization
                     {
                         *operation_id,
@@ -583,22 +597,36 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             };
 
             // The newly registered Operation must still be IDLE.
-            if (registered_operation->getLifecycleState() != LifecycleState::IDLE)
+            try
             {
+
+                   if (registered_operation->getLifecycleState() != LifecycleState::IDLE)
+                   {
+                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                      result.reason_codes.push_back("REGISTERED_OPERATION_INITIAL_STATE_INVALID");
+
+                      return result;
+                   }
+            }
+            catch (...)
+            {
+
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("REGISTERED_OPERATION_INITIAL_STATE_INVALID");
+                result.reason_codes.push_back("REGISTERED_OPERATION_INITIAL_STATE_CHECK_EXCEPTION");
 
                 return result;
+
             }
-
             // Runtime Controller authorizes IDLE -> VALIDATING.
-            LifecycleAuthorization lifecycle_authorization{*operation_id, LifecycleState::IDLE, LifecycleState::VALIDATING};
-
             LifecycleTransitionResult transition_result{};
 
             try
             {
+
+                LifecycleAuthorization lifecycle_authorization{*operation_id, LifecycleState::IDLE, LifecycleState::VALIDATING};
+
                 transition_result = registered_operation->tryTransitionLifecycleState(lifecycle_authorization);
             }
             catch (...)
@@ -621,133 +649,13 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
             // The first attempt must be created while
             // the Operation is in VALIDATING.
-            if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
-            {
-                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
-
-                return result;
-            }
-
-            // A newly registered Operation must have no attempts.
-            if (registered_operation->getAttemptCount() != 0)
-            {
-                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                result.reason_codes.push_back("FIRST_ATTEMPT_INITIAL_COUNT_INVALID");
-
-                return result;
-            }
-
             try
             {
-                // Runtime Controller generates the first AttemptId.
-                AttemptId attempt_id = identifier_provider_.nextAttemptId();
-
-                // Runtime Controller issues one-time authorization.
-                AttemptCreationAuthorization attempt_authorization{*operation_id, attempt_id, LifecycleState::VALIDATING, 0};
-
-                // Operation validates and consumes the authorization.
-                AttemptCreationResult attempt_creation_result = registered_operation->tryCreateAttempt(attempt_authorization);
-
-                switch (attempt_creation_result)
-                {
-                    case AttemptCreationResult::CREATED:
-                    {
-                        break;
-                    }
-
-                    case AttemptCreationResult::AUTHORIZATION_ALREADY_USED:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_ALREADY_USED");
-
-                        return result;
-                    }
-
-                    case AttemptCreationResult::OPERATION_MISMATCH:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_MISMATCH");
-
-                        return result;
-                    }
-
-                    case AttemptCreationResult::STALE_AUTHORIZATION:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_STALE");
-
-                        return result;
-                    }
-
-                    case AttemptCreationResult::OPERATION_NOT_VALIDATING:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
-
-                        return result;
-                    }
-
-                    case AttemptCreationResult::DUPLICATE_ATTEMPT_ID:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_ID_DUPLICATE");
-
-                        return result;
-                    }
-
-                    case AttemptCreationResult::ATTEMPT_NUMBER_EXHAUSTED:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_NUMBER_EXHAUSTED");
-
-                        return result;
-                    }
-
-                    default:
-                    {
-                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                        result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_RESULT_INVALID");
-
-                        return result;
-                    }
-                }
-
-                // Verify that the first attempt was associated.
-                if (registered_operation->getAttemptCount() != 1)
-                {
-                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                    result.reason_codes.push_back("FIRST_ATTEMPT_ASSOCIATION_COUNT_INVALID");
-
-                    return result;
-                }
-
-                if (!registered_operation->findAttempt(attempt_id).has_value())
-                {
-                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                    result.reason_codes.push_back("FIRST_ATTEMPT_ASSOCIATION_NOT_FOUND");
-
-                    return result;
-                }
-
-                // The Operation must remain VALIDATING
-                // until consistency checks are completed.
                 if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
                 {
                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                    result.reason_codes.push_back("FIRST_ATTEMPT_LIFECYCLE_STATE_CHANGED");
+                    result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
 
                     return result;
                 }
@@ -756,10 +664,191 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             {
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_EXCEPTION");
+                result.reason_codes.push_back("FIRST_ATTEMPT_LIFECYCLE_STATE_CHECK_EXCEPTION");
 
                 return result;
             }
+
+            // A newly registered Operation must have no attempts.
+            try
+            {
+                if (registered_operation->getAttemptCount() != 0)
+                {
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back("FIRST_ATTEMPT_INITIAL_COUNT_INVALID");
+
+                    return result;
+                }
+            }
+            catch (...)
+            {
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back("FIRST_ATTEMPT_INITIAL_COUNT_CHECK_EXCEPTION");
+
+                return result;
+            }
+
+            std::optional<AttemptId> generated_attempt_id{};
+           // Step 1: Generate the AttemptId.
+           try
+           {
+               generated_attempt_id.emplace(identifier_provider_.nextAttemptId());
+           }
+           catch (...)
+           {
+               result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+               result.reason_codes.push_back("FIRST_ATTEMPT_ID_GENERATION_EXCEPTION");
+
+               return result;
+           }
+
+           // Step 2: Construct Runtime authorization and create the attempt.
+           std::optional<AttemptCreationResult> attempt_creation_result{};
+
+           try
+           {
+               AttemptCreationAuthorization attempt_authorization{*operation_id, *generated_attempt_id, LifecycleState::VALIDATING, 0};
+
+               try
+               {
+                      attempt_creation_result.emplace(registered_operation->tryCreateAttempt(attempt_authorization));
+               }
+               catch (...)
+               {
+                       result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                       result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_EXCEPTION");
+
+                       return result;
+                }
+           }
+           catch (...)
+           {
+               result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+               result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_CREATION_EXCEPTION");
+
+               return result;
+           }
+
+          // Step 3: Interpret the attempt-creation result.
+          switch (*attempt_creation_result)
+          {
+               case AttemptCreationResult::CREATED:
+               {
+                        break;
+               }
+
+               case AttemptCreationResult::AUTHORIZATION_ALREADY_USED:
+               {
+                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                        result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_ALREADY_USED");
+
+                        return result;
+               }
+
+               case AttemptCreationResult::OPERATION_MISMATCH:
+               {
+                       result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                       result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_MISMATCH");
+
+                       return result;
+               }
+
+               case AttemptCreationResult::STALE_AUTHORIZATION:
+               {
+                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                      result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_STALE");
+
+                      return result;
+               }
+
+               case AttemptCreationResult::OPERATION_NOT_VALIDATING:
+               {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
+
+                     return result;
+               }
+
+               case AttemptCreationResult::DUPLICATE_ATTEMPT_ID:
+               {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_ID_DUPLICATE");
+
+                     return result;
+               }
+
+               case AttemptCreationResult::ATTEMPT_NUMBER_EXHAUSTED:
+               {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_NUMBER_EXHAUSTED");
+
+                     return result;
+               }
+
+               default:
+               {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_RESULT_INVALID");
+
+                     return result;
+                }
+
+          }
+
+           // Step 4: Verify that the first attempt was associated.
+           try
+           {
+               if (registered_operation->getAttemptCount() != 1)
+               {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_ASSOCIATION_COUNT_INVALID");
+
+                     return result;
+               }
+            }
+            catch (...)
+            {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_ASSOCIATION_COUNT_CHECK_EXCEPTION");
+
+                     return result;
+             }
+
+            // Step 5: Verify that the Operation remains VALIDATING.
+            try
+            {
+                if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+                {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_LIFECYCLE_STATE_CHANGED");
+
+                     return result;
+                 }
+            }
+            catch (...)
+            {
+                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                     result.reason_codes.push_back("FIRST_ATTEMPT_LIFECYCLE_STATE_CHECK_EXCEPTION");
+
+                     return result;
+            }
+
 
             // Stage 9: Verify consistency before READY.
 
@@ -798,7 +887,11 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
             catch (...)
             {
-                 return failFinalConsistencyValidation("OPERATION_CONSISTENCY_SNAPSHOT_EXCEPTION");
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back("OPERATION_CONSISTENCY_SNAPSHOT_EXCEPTION");
+
+                return result;
             }
 
             if (operation_snapshot->operation_id != *operation_id)
@@ -806,22 +899,53 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return failFinalConsistencyValidation("OPERATION_SNAPSHOT_ID_MISMATCH");
             }
 
+            if (operation_snapshot->failure_kind.has_value() || operation_snapshot->failure_detail.has_value())
+            {
+                return failFinalConsistencyValidation("OPERATION_SNAPSHOT_FAILURE_CONTEXT_UNEXPECTED");
+            }
+
             if (operation_snapshot->lifecycle_state != LifecycleState::VALIDATING)
             {
                 return failFinalConsistencyValidation("OPERATION_SNAPSHOT_LIFECYCLE_MISMATCH");
             }
 
-            if (operation_snapshot->attempts.size() != 1 || registered_operation->getAttemptCount() != 1)
+            if (operation_snapshot->attempts.size() != 1)
             {
                 return failFinalConsistencyValidation("OPERATION_SNAPSHOT_ATTEMPT_COUNT_MISMATCH");
+            }
+
+            try
+            {
+                if (registered_operation->getAttemptCount() != 1)
+                {
+                    return failFinalConsistencyValidation("OPERATION_SNAPSHOT_ATTEMPT_COUNT_MISMATCH");
+                }
+            }
+            catch (...)
+            {
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back("OPERATION_SNAPSHOT_ATTEMPT_COUNT_CHECK_EXCEPTION");
+
+                return result;
             }
 
             // Verify the first attempt's identity and numbering.
             const ExecutionAttemptSnapshot& first_attempt = operation_snapshot->attempts.front();
 
+            if (first_attempt.attempt_id != *generated_attempt_id)
+            {
+                return failFinalConsistencyValidation("FIRST_ATTEMPT_ID_MISMATCH");
+            }
+
             if (first_attempt.operation_id != *operation_id)
             {
                 return failFinalConsistencyValidation("FIRST_ATTEMPT_OPERATION_ID_MISMATCH");
+            }
+
+            if (first_attempt.status != ExecutionStatus::NOT_STARTED)
+            {
+                return failFinalConsistencyValidation("FIRST_ATTEMPT_INITIAL_STATUS_INVALID");
             }
 
             if (first_attempt.attempt_number != 1)
@@ -830,7 +954,25 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
 
             // Detached lookup must agree with the aggregate snapshot.
-            const auto registered_attempt = registered_operation->findAttempt(first_attempt.attempt_id);
+            std::optional<ExecutionAttemptSnapshot> registered_attempt{};
+
+            try
+            {
+                const auto lookup_result = registered_operation->findAttempt(first_attempt.attempt_id);
+
+                if (lookup_result.has_value())
+                {
+                    registered_attempt.emplace(*lookup_result);
+                }
+            }
+            catch (...)
+            {
+                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                 result.reason_codes.push_back("FIRST_ATTEMPT_DETACHED_LOOKUP_EXCEPTION");
+
+                 return result;
+            }
 
             if (!registered_attempt.has_value())
             {
@@ -845,21 +987,36 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
             // Confirm the live Operation remains VALIDATING
             // before Runtime Controller authorizes READY.
-            if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+            try
             {
-                return failFinalConsistencyValidation("OPERATION_STATE_CHANGED_BEFORE_READY");
+                if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+                {
+                    return failFinalConsistencyValidation("OPERATION_STATE_CHANGED_BEFORE_READY");
+                }
+            }
+            catch (...)
+            {
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back("OPERATION_STATE_CHECK_BEFORE_READY_EXCEPTION");
+
+                return result;
             }
 
             // Runtime Controller authorizes VALIDATING -> READY.
-            LifecycleAuthorization ready_authorization{*operation_id, LifecycleState::VALIDATING, LifecycleState::READY};
-
             try
             {
+                LifecycleAuthorization ready_authorization{*operation_id, LifecycleState::VALIDATING, LifecycleState::READY};
+
                 transition_result = registered_operation->tryTransitionLifecycleState(ready_authorization);
             }
             catch (...)
             {
-                return failFinalConsistencyValidation("OPERATION_CONSISTENCY_SNAPSHOT_EXCEPTION");
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back("OPERATION_READY_TRANSITION_EXCEPTION");
+
+                return result;
             }
 
             if (transition_result != LifecycleTransitionResult::TRANSITIONED)
@@ -872,16 +1029,26 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
 
             // Confirm the resulting lifecycle state.
-            if (registered_operation->getLifecycleState() != LifecycleState::READY)
+            try
+            {
+                if (registered_operation->getLifecycleState() != LifecycleState::READY)
+                {
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back("OPERATION_READY_STATE_NOT_CONFIRMED");
+
+                    return result;
+                }
+            }
+            catch (...)
             {
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("OPERATION_READY_STATE_NOT_CONFIRMED");
+                result.reason_codes.push_back("OPERATION_READY_STATE_CHECK_EXCEPTION");
 
                 return result;
             }
 
-/**/
             result.status = ActionProcessingStatus::OPERATION_ACCEPTED;
 
             return result;

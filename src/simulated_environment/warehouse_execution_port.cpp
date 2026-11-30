@@ -53,8 +53,8 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
             return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN);
         }
 
-        return ExecutionResult(existing_receipt->operation_id, existing_receipt->attempt_id,
-            existing_receipt->completed ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN);
+        return ExecutionResult(existing_receipt->operation_id, existing_receipt->attempt_id, existing_receipt->completed
+               ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN, existing_receipt->evidence);
     }
 
     // Reserve the AttemptId before invoking the simulator.
@@ -89,6 +89,11 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
 
         receipt.outcome = mapSimulationStatus(simulation_result.status());
 
+        if (receipt.outcome == ExecutionOutcome::CONFIRMED_SUCCESS)
+        {
+            receipt.evidence = simulation_result.evidence();
+        }
+
         receipt.completed = true;
     }
     catch (...)
@@ -99,7 +104,7 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
         receipt.completed = true;
     }
 
-    return ExecutionResult(receipt.operation_id, receipt.attempt_id, receipt.outcome);
+    return ExecutionResult(receipt.operation_id, receipt.attempt_id, receipt.outcome, receipt.evidence);
 }
 
 std::optional<runtime::execution::ExecutionResult> WarehouseExecutionPort::queryResult(const runtime::OperationId& operation_id,
@@ -117,7 +122,8 @@ std::optional<runtime::execution::ExecutionResult> WarehouseExecutionPort::query
         return std::nullopt;
     }
 
-    return ExecutionResult(receipt->operation_id, receipt->attempt_id, receipt->completed ? receipt->outcome : runtime::execution::ExecutionOutcome::UNKNOWN);
+    return ExecutionResult(receipt->operation_id, receipt->attempt_id, receipt->completed ? receipt->outcome : runtime::execution::ExecutionOutcome::UNKNOWN,
+           receipt->evidence);
 }
 
 } // namespace runtime::warehouse

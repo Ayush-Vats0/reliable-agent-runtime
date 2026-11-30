@@ -49,17 +49,18 @@ AggregateAdmissionResult aggregatePolicyResults(std::vector<PolicyResult> policy
         result.evaluation_status = AdmissionEvaluationStatus::COMPLETED;
     }
 
+    if (has_error)
+    {
+        // A policy evaluation error prevents a reliable
+        // aggregate admission decision.
+        result.decision = std::nullopt;
+        return result;
+    }
+
     if (has_reject)
     {
         result.decision = AdmissionDecision::REJECT;
         result.reason_codes.push_back("POLICY_REJECTED");
-        return result;
-    }
-
-    if (has_error)
-    {
-        // No reliable admission decision can be produced.
-        result.decision = std::nullopt;
         return result;
     }
 

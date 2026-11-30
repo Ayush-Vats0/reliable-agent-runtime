@@ -1,10 +1,12 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <vector>
 #include <string>
 
 #include "runtime/execution/environment_execution_port.hpp"
+#include "runtime/execution/execution_evidence.hpp"
 #include "runtime/simulated_environment/warehouse_simulator.hpp"
 
 namespace runtime::warehouse
@@ -35,6 +37,7 @@ private:
         runtime::AttemptId attempt_id;
         runtime::execution::ExecutionOutcome outcome;
         bool completed;
+        std::shared_ptr<const runtime::execution::ExecutionEvidence> evidence;
     };
 
     [[nodiscard]]

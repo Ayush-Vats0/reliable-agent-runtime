@@ -21,10 +21,12 @@ namespace
 
 bool isValidIdentifier(const std::string& value)
 {
-    return std::any_of(value.begin(), value.end(), [](unsigned char character)
-        {
-            return !std::isspace(character);
-        });
+    if (value.empty())
+    {
+        return false;
+    }
+
+    return std::none_of(value.begin(), value.end(), [](unsigned char character) {return std::isspace(character) != 0;});
 }
 
 runtime::environment::PreconditionsCheckResult makePreconditionPass()

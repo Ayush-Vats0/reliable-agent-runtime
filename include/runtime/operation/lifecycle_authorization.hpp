@@ -30,7 +30,6 @@ private:
     );
 
     friend class RuntimeController;
-    friend class Operation;
 
     bool consumed;
 
@@ -45,6 +44,16 @@ public:
     const OperationId& getOperationId() const;
     LifecycleState getExpectedState() const;
     LifecycleState getRequestedState() const;
+
+    const std::optional<OperationFailureKind>& getFailureKind() const noexcept
+    {
+         return failure_kind;
+    }
+
+    const std::optional<std::string>& getFailureDetail() const noexcept
+    {
+         return failure_detail;
+    }
 
     bool tryConsume();
 };

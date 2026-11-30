@@ -43,42 +43,43 @@ namespace runtime
   attempts() initializes an empty vector.
 */
 
-    bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, LifecycleState requested_state) const
+bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, LifecycleState requested_state) const
+{
+    switch (current_state)
     {
-         switch (current_state)
-         {
-                 case LifecycleState::IDLE:
-                      return requested_state == LifecycleState::VALIDATING;
+        case LifecycleState::IDLE:
+            return requested_state == LifecycleState::VALIDATING;
 
-                 case LifecycleState::VALIDATING:
-                      return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
+        case LifecycleState::VALIDATING:
+            return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
 
-                 case LifecycleState::READY:
-                      return requested_state == LifecycleState::EXECUTING || requested_state == LifecycleState::FAILED;
+        case LifecycleState::READY:
+            return requested_state == LifecycleState::EXECUTING || requested_state == LifecycleState::FAILED;
 
-                 case LifecycleState::EXECUTING:
-                      return requested_state == LifecycleState::VERIFYING || requested_state == LifecycleState::RECONCILING;
+        case LifecycleState::EXECUTING:
+            return requested_state == LifecycleState::VERIFYING || requested_state == LifecycleState::RECOVERING || requested_state == LifecycleState::RECONCILING;
 
-                 case LifecycleState::VERIFYING:
-                      return requested_state == LifecycleState::COMPLETED || requested_state == LifecycleState::RECOVERING || requested_state == LifecycleState::FAILED;
+        case LifecycleState::VERIFYING:
+            return requested_state == LifecycleState::COMPLETED || requested_state == LifecycleState::RECOVERING || requested_state == LifecycleState::RECONCILING ||
+                   requested_state == LifecycleState::FAILED;
 
-                 case LifecycleState::RECONCILING:
-                      return requested_state == LifecycleState::COMPLETED || requested_state == LifecycleState::RECOVERING ||
-                      requested_state == LifecycleState::UNRESOLVED;
+        case LifecycleState::RECONCILING:
+            return requested_state == LifecycleState::VERIFYING || requested_state == LifecycleState::RECOVERING || requested_state == LifecycleState::RECONCILING ||
+                   requested_state == LifecycleState::UNRESOLVED;
 
-                 case LifecycleState::RECOVERING:
-                      return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
+        case LifecycleState::RECOVERING:
+            return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
 
-                 case LifecycleState::UNRESOLVED:
-                      return requested_state == LifecycleState::VERIFYING;
+        case LifecycleState::UNRESOLVED:
+            return requested_state == LifecycleState::VERIFYING || requested_state == LifecycleState::RECOVERING;
 
-                 case LifecycleState::COMPLETED:
-                 case LifecycleState::FAILED:
-                      return false;
-         }
+        case LifecycleState::COMPLETED:
+        case LifecycleState::FAILED:
+            return false;
+    }
 
-          return false;
-     }
+    return false;
+}
 
     LifecycleTransitionResult Operation::tryTransitionLifecycleState(LifecycleAuthorization& authorization)
 {
@@ -112,16 +113,16 @@ namespace runtime
 
     if (requests_failure)
     {
-        if (!authorization.failure_kind.has_value() || !authorization.failure_detail.has_value() || authorization.failure_detail->empty())
+        if (!authorization.getFailureKind().has_value() || !authorization.getFailureDetail().has_value() || authorization.getFailureDetail()->empty())
         {
-            return LifecycleTransitionResult::FAILURE_CONTEXT_REQUIRED;
+              return LifecycleTransitionResult::FAILURE_CONTEXT_REQUIRED;
         }
 
         // VALIDATING -> FAILED is reserved for final
         // Runtime consistency validation failure.
         if (lifecycle_state == LifecycleState::VALIDATING)
         {
-            if (*authorization.failure_kind != OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE)
+            if (*authorization.getFailureKind() != OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE)
             {
                 return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
             }
@@ -130,21 +131,21 @@ namespace runtime
         // required pre-execution event append.
         else if (lifecycle_state == LifecycleState::READY)
         {
-            if (*authorization.failure_kind != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE)
+            if (*authorization.getFailureKind() != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE)
             {
                 return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
             }
         }
         else
         {
-            return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
         }
     }
     else
     {
-        if (authorization.failure_kind.has_value() || authorization.failure_detail.has_value())
+        if (authorization.getFailureKind().has_value() || authorization.getFailureDetail().has_value())
         {
-            return LifecycleTransitionResult::FAILURE_CONTEXT_NOT_ALLOWED;
+                return LifecycleTransitionResult::FAILURE_CONTEXT_NOT_ALLOWED;
         }
     }
 
@@ -152,8 +153,8 @@ namespace runtime
     // authorization and transition checks have passed.
     if (requests_failure)
     {
-        failure_kind = authorization.failure_kind;
-        failure_detail = std::move(authorization.failure_detail);
+        failure_kind = authorization.getFailureKind();
+        failure_detail = authorization.getFailureDetail();
     }
 
     // Step 7: Apply the authorized transition.

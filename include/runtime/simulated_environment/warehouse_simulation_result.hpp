@@ -1,5 +1,10 @@
 #pragma once
 
+#include <memory>
+#include <utility>
+
+#include "runtime/execution/execution_evidence.hpp"
+
 namespace runtime::warehouse
 {
 
@@ -17,8 +22,8 @@ enum class WarehouseSimulationStatus
 class WarehouseSimulationResult final
 {
 public:
-    explicit WarehouseSimulationResult(WarehouseSimulationStatus status) noexcept
-        : status_(status)
+    explicit WarehouseSimulationResult(WarehouseSimulationStatus status, std::shared_ptr<const runtime::execution::ExecutionEvidence> evidence = {}) noexcept
+        : status_(status), evidence_(std::move(evidence))
     {
     }
 
@@ -36,8 +41,15 @@ public:
         return status_;
     }
 
+    [[nodiscard]]
+    const std::shared_ptr<const runtime::execution::ExecutionEvidence>& evidence() const noexcept
+    {
+        return evidence_;
+    }
+
 private:
     const WarehouseSimulationStatus status_;
+    const std::shared_ptr<const runtime::execution::ExecutionEvidence> evidence_;
 };
 
 } // namespace runtime::warehouse

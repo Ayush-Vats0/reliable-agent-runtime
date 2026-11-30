@@ -1,5 +1,7 @@
 #include "runtime/simulated_environment/warehouse_simulator.hpp"
 #include "runtime/simulated_environment/warehouse_action_payloads.hpp"
+#include "runtime/simulated_environment/warehouse_execution_evidence.hpp"
+#include <memory>
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -202,7 +204,9 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
                 return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
             }
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+            auto evidence = std::make_shared<const WarehouseInventoryEvidence>(inspect->skuId(), inspect->locationId(), *quantity);
+
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
         }
 
         case WarehouseActionType::RECEIVE_STOCK:
@@ -250,6 +254,10 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
                 return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
             }
 
+            const Quantity resulting_quantity = *current_quantity + receive->quantity();
+
+            auto evidence = std::make_shared<const WarehouseInventoryEvidence>(receive->skuId(), receive->locationId(), resulting_quantity);
+
             auto& sku_inventory = inventory_by_sku_[receive->skuId()];
 
             auto [inventory_iterator, inserted] = sku_inventory.try_emplace(receive->locationId(), Quantity{0});
@@ -260,7 +268,7 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             location_occupancy_.at(receive->locationId()) += receive->quantity();
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
         }
 
         case WarehouseActionType::PICK_STOCK:
@@ -308,6 +316,10 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
                 return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
             }
 
+            const Quantity resulting_quantity = *current_quantity - pick->quantity();
+
+            auto evidence = std::make_shared<const WarehouseInventoryEvidence>(pick->skuId(), pick->locationId(), resulting_quantity);
+
             auto& sku_inventory = inventory_by_sku_.at(pick->skuId());
 
             auto& inventory_quantity = sku_inventory.at(pick->locationId());
@@ -316,7 +328,7 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             location_occupancy_.at(pick->locationId()) -= pick->quantity();
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+            return WarehouseSimulationResult{ WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
         }
 
         case WarehouseActionType::TRANSFER_STOCK:
@@ -387,31 +399,37 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
                 return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
             }
 
+            const Quantity resulting_source_quantity = *source_quantity - transfer->quantity();
+
+            const Quantity resulting_destination_quantity = *destination_quantity + transfer->quantity();
+
+            auto evidence = std::make_shared<const WarehouseTransferEvidence>(transfer->skuId(), transfer->sourceLocationId(), transfer->destinationLocationId(),
+                            resulting_source_quantity, resulting_destination_quantity);
+
             auto& sku_inventory = inventory_by_sku_.at(transfer->skuId());
 
             auto& source_inventory = sku_inventory.at(transfer->sourceLocationId());
 
             // Prepare the destination entry before changing either
             // inventory quantity or location occupancy.
-            auto [destination_iterator, inserted] = sku_inventory.try_emplace(transfer->destinationLocationId(), Quantity{0});
+           auto [destination_iterator, inserted] = sku_inventory.try_emplace(transfer->destinationLocationId(), Quantity{0});
 
-            (void)inserted;
+           (void)inserted;
 
-            // Commit: all domain checks have passed.
-            source_inventory -= transfer->quantity();
+           // Commit: all domain checks have passed.
+           source_inventory -= transfer->quantity();
 
-            destination_iterator->second += transfer->quantity();
+           destination_iterator->second += transfer->quantity();
 
-            location_occupancy_.at(transfer->sourceLocationId()) -= transfer->quantity();
+           location_occupancy_.at(transfer->sourceLocationId()) -= transfer->quantity();
 
-            location_occupancy_.at(transfer->destinationLocationId()) += transfer->quantity();
+           location_occupancy_.at(transfer->destinationLocationId()) += transfer->quantity();
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED};
+           return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
         }
     }
 
     return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
 }
-
 
 } // namespace runtime::warehouse

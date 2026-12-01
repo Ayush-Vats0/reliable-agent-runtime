@@ -5,9 +5,10 @@ namespace runtime::verification
 
 enum class VerificationOutcome
 {
-    SATISFIED,
+    MATCH,
     MISMATCH,
-    PENDING,
+    UNABLE_TO_VERIFY,
+    NOT_APPLICABLE,
     ERROR
 };
 

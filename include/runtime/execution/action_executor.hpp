@@ -3,6 +3,7 @@
 #include "runtime/execution/environment_execution_port.hpp"
 #include "runtime/execution/execution_result.hpp"
 #include "runtime/execution/execution_authorization.hpp"
+#include <optional>
 
 namespace runtime::execution
 {
@@ -22,6 +23,9 @@ public:
 
     [[nodiscard]]
     ExecutionResult execute(const ExecutionRequest& request, runtime::ExecutionAuthorization& authorization);
+
+    [[nodiscard]]
+    std::optional<ExecutionResult> queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id) const;
 
 private:
     EnvironmentExecutionPort& execution_port_;

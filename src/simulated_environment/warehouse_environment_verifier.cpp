@@ -13,10 +13,10 @@ runtime::verification::VerificationResult WarehouseEnvironmentVerifier::verify(c
     using runtime::verification::VerificationOutcome;
     using runtime::verification::VerificationResult;
 
-    // Missing evidence is not a verified mismatch.
+    // Missing evidence is insufficient to establish the expected outcome.
     if (!evidence)
     {
-        return VerificationResult(operation_id, attempt_id, VerificationOutcome::PENDING);
+        return VerificationResult(operation_id, attempt_id, VerificationOutcome::UNABLE_TO_VERIFY);
     }
 
     const auto* warehouse_expected = dynamic_cast<const WarehouseValidatedExpectedOutcome*>(&expected_outcome);
@@ -50,7 +50,7 @@ runtime::verification::VerificationResult WarehouseEnvironmentVerifier::verify(c
         }
 
         const VerificationOutcome outcome = inventory_evidence->observedQuantity() == inventory_expected->expectedQuantity()
-                ? VerificationOutcome::SATISFIED : VerificationOutcome::MISMATCH;
+                ? VerificationOutcome::MATCH : VerificationOutcome::MISMATCH;
 
         return VerificationResult(operation_id, attempt_id, outcome);
     }
@@ -76,7 +76,7 @@ runtime::verification::VerificationResult WarehouseEnvironmentVerifier::verify(c
 
         const bool destination_matches = transfer_evidence->observedDestinationQuantity() == transfer_expected->expectedDestinationQuantity();
 
-        const VerificationOutcome outcome = source_matches && destination_matches ? VerificationOutcome::SATISFIED : VerificationOutcome::MISMATCH;
+        const VerificationOutcome outcome = source_matches && destination_matches ? VerificationOutcome::MATCH : VerificationOutcome::MISMATCH;
 
         return VerificationResult(operation_id, attempt_id, outcome);
     }

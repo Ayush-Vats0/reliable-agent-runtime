@@ -1,15 +1,18 @@
 #include "runtime/execution/action_executor.hpp"
+#include "runtime/environment/environment_integration_configuration_error.hpp"
 
 namespace runtime::execution
 {
 
 ExecutionResult ActionExecutor::execute(const ExecutionRequest& request, runtime::ExecutionAuthorization& authorization)
 {
-    // Authorization must be correlated with this request.
-    if (authorization.getOperationId() != request.operationId() || authorization.getAttemptId() != request.attemptId())
+    // Authorization must be bound to this exact operation,
+    // attempt, attempt number, and validated action.
+    if (authorization.getOperationId() != request.operationId() || authorization.getAttemptId() != request.attemptId() ||
+    authorization.getAttemptNumber() != request.attemptNumber() || authorization.getValidatedAction() != request.validatedAction())
     {
-        return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN);
-    }
+        return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN
+    );}
 
     // Consume before crossing the environment boundary.
     // A consumed token can never authorize another invocation.
@@ -30,13 +33,23 @@ ExecutionResult ActionExecutor::execute(const ExecutionRequest& request, runtime
 
         return result;
     }
+    catch (const runtime::environment::EnvironmentIntegrationConfigurationError&)
+    {
+    // This is a configuration defect, not an execution outcome.
+    // Preserve its classification for the Runtime boundary.
+    throw;
+    }
     catch (...)
     {
-        // The environment may have acted before throwing.
-        // Never retry here; the outcome is unresolved.
-        return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN);
+    // The environment may have acted before throwing.
+    // Never retry here; the outcome is unresolved.
+    return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN);
     }
 }
 
-} // namespace runtime::execution
+std::optional<ExecutionResult> ActionExecutor::queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id) const
+{
+    return execution_port_.queryResult(operation_id, attempt_id);
+}
 
+} // namespace runtime::execution

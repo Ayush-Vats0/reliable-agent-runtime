@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -14,10 +15,15 @@ namespace runtime::execution
 class ExecutionRequest final
 {
 public:
-    ExecutionRequest(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id,
-    std::shared_ptr<const runtime::common::ValidatedAction> validated_action)
-        : operation_id_(operation_id), attempt_id_(attempt_id), validated_action_(std::move(validated_action))
+    ExecutionRequest(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id, std::uint32_t attempt_number,
+        std::shared_ptr<const runtime::common::ValidatedAction> validated_action)
+        : operation_id_(operation_id), attempt_id_(attempt_id), attempt_number_(attempt_number), validated_action_(std::move(validated_action))
     {
+        if (attempt_number_ == 0)
+        {
+            throw std::invalid_argument("ExecutionRequest requires a positive attempt number");
+        }
+
         if (!validated_action_)
         {
             throw std::invalid_argument("ExecutionRequest requires a validated action");
@@ -43,6 +49,12 @@ public:
     }
 
     [[nodiscard]]
+    std::uint32_t attemptNumber() const noexcept
+    {
+        return attempt_number_;
+    }
+
+    [[nodiscard]]
     const std::shared_ptr<const runtime::common::ValidatedAction>& validatedAction() const noexcept
     {
         return validated_action_;
@@ -51,8 +63,8 @@ public:
 private:
     const runtime::OperationId operation_id_;
     const runtime::AttemptId attempt_id_;
-    const std::shared_ptr<const runtime::common::ValidatedAction>
-        validated_action_;
+    const std::uint32_t attempt_number_;
+    const std::shared_ptr<const runtime::common::ValidatedAction> validated_action_;
 };
 
 } // namespace runtime::execution

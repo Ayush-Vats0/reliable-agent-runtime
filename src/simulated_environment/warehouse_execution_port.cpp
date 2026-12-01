@@ -1,5 +1,5 @@
 #include "runtime/simulated_environment/warehouse_execution_port.hpp"
-
+#include "runtime/environment/environment_integration_configuration_error.hpp"
 #include <algorithm>
 #include <exception>
 #include <memory>
@@ -36,11 +36,14 @@ runtime::execution::ExecutionOutcome WarehouseExecutionPort::mapSimulationStatus
     return ExecutionOutcome::UNKNOWN;
 }
 
+
 runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtime::execution::ExecutionRequest& request)
 {
     using runtime::execution::ExecutionOutcome;
     using runtime::execution::ExecutionResult;
+    using runtime::environment::EnvironmentIntegrationConfigurationError;
 
+    // First preserve AttemptId deduplication.
     const auto existing_receipt = std::find_if(receipts_.begin(), receipts_.end(), [&request](const Receipt& receipt)
         {
             return receipt.attempt_id == request.attemptId();
@@ -54,7 +57,23 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
         }
 
         return ExecutionResult(existing_receipt->operation_id, existing_receipt->attempt_id, existing_receipt->completed
-               ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN, existing_receipt->evidence);
+                ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN, existing_receipt->evidence);
+    }
+
+    // Validate environment-specific representation before
+    // reserving a receipt or invoking the simulator.
+    const auto warehouse_action = std::dynamic_pointer_cast<const WarehouseValidatedAction>(request.validatedAction());
+
+    if (!warehouse_action)
+    {
+        throw EnvironmentIntegrationConfigurationError("WarehouseExecutionPort received an incompatible ""ValidatedAction implementation.");
+    }
+
+    const auto& payload = warehouse_action->warehousePayload();
+
+    if (!payload)
+    {
+        throw EnvironmentIntegrationConfigurationError("WarehouseValidatedAction contains a null warehouse payload.");
     }
 
     // Reserve the AttemptId before invoking the simulator.
@@ -62,26 +81,6 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
     receipts_.push_back(Receipt{request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN, false});
 
     Receipt& receipt = receipts_.back();
-
-    const auto warehouse_action = std::dynamic_pointer_cast<const WarehouseValidatedAction> (request.validatedAction());
-
-    if (!warehouse_action)
-    {
-        receipt.outcome = ExecutionOutcome::CONFIRMED_FAILURE;
-        receipt.completed = true;
-
-        return ExecutionResult(receipt.operation_id, receipt.attempt_id, receipt.outcome);
-    }
-
-    const auto& payload = warehouse_action->warehousePayload();
-
-    if (!payload)
-    {
-        receipt.outcome = ExecutionOutcome::CONFIRMED_FAILURE;
-        receipt.completed = true;
-
-        return ExecutionResult(receipt.operation_id, receipt.attempt_id, receipt.outcome);
-    }
 
     try
     {

@@ -3,10 +3,9 @@
 
 #include "runtime/event_logger/cooldown_controller.hpp"
 #include "runtime/event_logger/event_logger_entry.hpp"
-#include "runtime/event_logger/event_completion_source.hpp"
 #include "runtime/event_logger/event_id_provider.hpp"
 #include "runtime/event_logger/event_storage.hpp"
-#include "runtime/event_logger/event_submission_service.hpp"
+#include "runtime/event_logger/event_logger_runtime_service.hpp"
 
 #include <deque>
 #include <string>
@@ -15,9 +14,8 @@
 namespace runtime
 {
 
-class EventLogger final
-    : public IEventSubmissionService,
-      public IEventCompletionSource
+class EventLogger final : public IEventLoggerRuntimeService
+
 {
 private:
     IEventStorage& storage_;
@@ -57,10 +55,10 @@ public:
     EventCompletionStatus getCompletionStatus(const EventId& event_id) const override;
 
     [[nodiscard]]
-    EventAppendAttemptResult processNext(MonotonicTimePoint now);
+    EventAppendAttemptResult processNext(MonotonicTimePoint now) override;
 
     [[nodiscard]]
-    EventReconciliationResult reconcileHead();
+    EventReconciliationResult reconcileHead() override;
 };
 
 } // namespace runtime

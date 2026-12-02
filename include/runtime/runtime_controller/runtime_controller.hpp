@@ -1,16 +1,21 @@
 #ifndef RUNTIME_RUNTIME_CONTROLLER_HPP
 #define RUNTIME_RUNTIME_CONTROLLER_HPP
 
+#include <memory>
+#include "runtime/environment/environment_integration.hpp"
 #include "runtime/runtime_controller/identifier_provider.hpp"
-
 #include "runtime/admission_control/admission_controller.hpp"
 #include "runtime/clock/clock.hpp"
-#include "runtime/environment/environment_validator.hpp"
 #include "runtime/execution/action_executor.hpp"
 #include "runtime/operation_registry/operation_registry.hpp"
 #include "runtime/restriction_registry/restriction_registry.hpp"
 #include "runtime/common/action_intent.hpp"
 #include "runtime/runtime_controller/action_processing_result.hpp"
+#include "runtime/event_logger/event_logger_runtime_service.hpp"
+#include "runtime/runtime_controller/pending_pre_execution_barrier.hpp"
+#include "runtime/runtime_controller/advance_pending_operations_result.hpp"
+#include <string>
+#include <unordered_map>
 
 namespace runtime
 {
@@ -19,7 +24,8 @@ class RuntimeController final
 {
 public:
     RuntimeController(
-        environment::EnvironmentValidator& environment_validator,
+        std::shared_ptr<const environment::EnvironmentIntegration> environment_integration,
+        IEventLoggerRuntimeService& event_logger_service,
         RestrictionRegistry& restriction_registry,
         AdmissionController& admission_controller,
         OperationRegistry& operation_registry,
@@ -37,8 +43,13 @@ public:
     [[nodiscard]]
     ActionProcessingResult processAction(const ActionIntent& intent);
 
+    [[nodiscard]]
+    AdvancePendingOperationsResult advancePendingOperations();
+
 private:
-    environment::EnvironmentValidator& environment_validator_;
+    std::shared_ptr<const environment::EnvironmentIntegration> environment_integration_;
+    IEventLoggerRuntimeService& event_logger_service_;
+    std::unordered_map<std::string, PendingPreExecutionBarrier> pending_pre_execution_barriers_;
     RestrictionRegistry& restriction_registry_;
     AdmissionController& admission_controller_;
     OperationRegistry& operation_registry_;

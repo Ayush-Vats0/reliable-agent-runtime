@@ -3,7 +3,7 @@
 #include "runtime/restriction_registry/restriction_registered_event.hpp"
 #include "runtime/restriction_registry/restriction_released_event.hpp"
 #include "runtime/restriction_registry/restriction_expired_event.hpp"
-
+#include "runtime/event_logger/execution_authorization_intent_event.hpp"
 namespace runtime
 {
 
@@ -42,6 +42,11 @@ bool expiredEventEquals(const RestrictionExpiredEvent& lhs, const RestrictionExp
         && lhs.expires_at == rhs.expires_at;
 }
 
+bool executionAuthorizationIntentEventEquals(const ExecutionAuthorizationIntentEvent& lhs, const ExecutionAuthorizationIntentEvent& rhs)
+{
+    return lhs.operation_id == rhs.operation_id && lhs.attempt_id == rhs.attempt_id && lhs.attempt_number == rhs.attempt_number;
+}
+
 } // namespace
 
 bool eventDataEquals(const EventData& lhs, const EventData& rhs)
@@ -71,6 +76,13 @@ bool eventDataEquals(const EventData& lhs, const EventData& rhs)
 
         return right != nullptr && expiredEventEquals(*left, *right);
     }
+
+    if (const auto* left = std::get_if<ExecutionAuthorizationIntentEvent>(&lhs.payload))
+    {
+        const auto* right = std::get_if<ExecutionAuthorizationIntentEvent>(&rhs.payload);
+
+        return right != nullptr && executionAuthorizationIntentEventEquals(*left, *right);
+}
 
     return false;
 }

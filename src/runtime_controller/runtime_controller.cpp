@@ -8,22 +8,31 @@
 #include "runtime/operation/attempt_creation_authorization.hpp"
 #include "runtime/operation/attempt_creation_result.hpp"
 #include "runtime/operation/operation_failure_kind.hpp"
-
+#include "runtime/environment/environment_integration_configuration_error.hpp"
 #include <string>
 #include <optional>
+#include <utility>
 
 namespace runtime
 {
 
-RuntimeController::RuntimeController(environment::EnvironmentValidator& environment_validator, RestrictionRegistry& restriction_registry,
-    AdmissionController& admission_controller, OperationRegistry& operation_registry, execution::ActionExecutor& action_executor,
-    IClock& clock, IdentifierProvider& identifier_provider
-)
-    : environment_validator_(environment_validator), restriction_registry_(restriction_registry), admission_controller_(admission_controller),
-      operation_registry_(operation_registry), action_executor_(action_executor), clock_(clock), identifier_provider_(identifier_provider)
+RuntimeController::RuntimeController(std::shared_ptr<const environment::EnvironmentIntegration> environment_integration,
+    IEventLoggerRuntimeService& event_logger_service, RestrictionRegistry& restriction_registry, AdmissionController& admission_controller,
+    OperationRegistry& operation_registry, execution::ActionExecutor& action_executor, IClock& clock, IdentifierProvider& identifier_provider)
+    : environment_integration_(std::move(environment_integration)), event_logger_service_(event_logger_service),
+      restriction_registry_(restriction_registry), admission_controller_(admission_controller), operation_registry_(operation_registry),
+      action_executor_(action_executor), clock_(clock), identifier_provider_(identifier_provider)
 {
-}
+    if (!environment_integration_)
+    {
+        throw environment::EnvironmentIntegrationConfigurationError("RuntimeController requires a configured EnvironmentIntegration.");
+    }
 
+    if (!action_executor_.isBoundTo(environment_integration_->executionPort()))
+    {
+        throw environment::EnvironmentIntegrationConfigurationError("ActionExecutor is not bound to the EnvironmentIntegration execution port.");
+    }
+}
 
 ActionProcessingResult RuntimeController::processAction(const ActionIntent& intent)
 {
@@ -53,7 +62,7 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
     try
     {
-        validation_result = environment_validator_.validateRequest(intent);
+        validation_result = environment_integration_->validator().validateRequest(intent);
     }
     catch (...)
     {
@@ -374,7 +383,7 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
     try
     {
-        precondition_result = environment_validator_.checkPreconditions(*validation_result.validated_action);
+        precondition_result = environment_integration_->validator().checkPreconditions(*validation_result.validated_action);
     }
     catch (...)
     {

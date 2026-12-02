@@ -1,0 +1,19 @@
+#ifndef PRE_EXECUTION_BARRIER_STATE_HPP
+#define PRE_EXECUTION_BARRIER_STATE_HPP
+
+namespace runtime
+{
+
+enum class PreExecutionBarrierState
+{
+    SUBMISSION_REQUIRED,
+    APPEND_PENDING,
+    APPEND_CONFIRMED,
+    TERMINAL_FAILURE,
+    LOGGER_STATE_ERROR
+};
+
+} // namespace runtime
+
+#endif // PRE_EXECUTION_BARRIER_STATE_HPP
+

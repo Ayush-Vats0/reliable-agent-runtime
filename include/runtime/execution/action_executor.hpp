@@ -27,6 +27,12 @@ public:
     [[nodiscard]]
     std::optional<ExecutionResult> queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id) const;
 
+    [[nodiscard]]
+    bool isBoundTo(const EnvironmentExecutionPort& execution_port) const noexcept
+    {
+        return &execution_port_ == &execution_port;
+    }
+
 private:
     EnvironmentExecutionPort& execution_port_;
 };

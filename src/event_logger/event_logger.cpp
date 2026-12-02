@@ -28,29 +28,28 @@ PendingEvent EventLogger::createEvent(EventData data)
 
 bool EventLogger::isValidEventData(const EventData& data) const noexcept
 {
-    /*
-     * The current EventPayload contains only the three
-     * Restriction Registry event alternatives.
-     *
-     * Therefore, V1 currently accepts restriction events
-     * produced by the Restriction Registry.
-     *
-     * Extend this validation when additional payload
-     * alternatives and event producers are introduced.
-     */
-
-    if (data.domain != EventDomain::RESTRICTION)
+    if (data.domain == EventDomain::RESTRICTION)
     {
-        return false;
+        if (data.source != EventSource::RESTRICTION_REGISTRY)
+        {
+            return false;
+        }
+
+        return std::holds_alternative<RestrictionRegisteredEvent>(data.payload) || std::holds_alternative<RestrictionReleasedEvent>(data.payload)
+               || std::holds_alternative<RestrictionExpiredEvent>(data.payload);
     }
 
-    if (data.source != EventSource::RESTRICTION_REGISTRY)
+    if (data.domain == EventDomain::RUNTIME)
     {
-        return false;
+        if (data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            return false;
+        }
+
+        return std::holds_alternative<ExecutionAuthorizationIntentEvent>(data.payload);
     }
 
-    return std::holds_alternative<RestrictionRegisteredEvent> (data.payload) || std::holds_alternative<RestrictionReleasedEvent>(data.payload)
-        || std::holds_alternative<RestrictionExpiredEvent> (data.payload);
+    return false;
 }
 
 EventSubmissionResult EventLogger::submit(const PendingEvent& event)
@@ -152,6 +151,7 @@ EventSubmissionResult EventLogger::submit(const PendingEvent& event)
     return EventSubmissionResult{EventSubmissionStatus::QUEUED};
 }
 
+
 EventCompletionStatus EventLogger::getCompletionStatus(const EventId& event_id) const
 {
     const auto entry_iterator = entries_.find(event_id.getValue());
@@ -161,9 +161,22 @@ EventCompletionStatus EventLogger::getCompletionStatus(const EventId& event_id) 
         return EventCompletionStatus::NOT_FOUND;
     }
 
-    switch (entry_iterator->second.getState())
+    const EventLoggerEntry& entry = entry_iterator->second;
+
+    switch (entry.getState())
     {
         case EventLoggerEntryState::QUEUED:
+        {
+            const auto& last_status = entry.getLastAttemptStatus();
+
+            if (last_status.has_value() && last_status.value() == EventAppendAttemptStatus::SEQUENCE_EXHAUSTED)
+            {
+                return EventCompletionStatus::TERMINAL_FAILURE;
+            }
+
+            return EventCompletionStatus::PENDING;
+        }
+
         case EventLoggerEntryState::APPENDING:
         {
             return EventCompletionStatus::PENDING;
@@ -181,15 +194,7 @@ EventCompletionStatus EventLogger::getCompletionStatus(const EventId& event_id) 
 
         case EventLoggerEntryState::CONFLICT_BLOCKED:
         {
-            /*
-             * Conservative mapping: the event is not
-             * confirmed appended and cannot progress.
-             *
-             * This public completion status must not be
-             * used for internal state-transition decisions.
-             */
-
-            return EventCompletionStatus::OUTCOME_UNKNOWN;
+            return EventCompletionStatus::TERMINAL_FAILURE;
         }
     }
 
@@ -588,4 +593,3 @@ EventReconciliationResult EventLogger::reconcileHead()
 }
 
 } // namespace runtime
-

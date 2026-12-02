@@ -4,13 +4,14 @@
 #include "runtime/restriction_registry/restriction_registered_event.hpp"
 #include "runtime/restriction_registry/restriction_released_event.hpp"
 #include "runtime/restriction_registry/restriction_expired_event.hpp"
+#include "runtime/event_logger/execution_authorization_intent_event.hpp"
 
 #include <variant>
 
 namespace runtime
 {
 
-using EventPayload = std::variant<RestrictionRegisteredEvent, RestrictionReleasedEvent, RestrictionExpiredEvent>;
+using EventPayload = std::variant<RestrictionRegisteredEvent, RestrictionReleasedEvent, RestrictionExpiredEvent, ExecutionAuthorizationIntentEvent>;
 
 } // namespace runtime
 

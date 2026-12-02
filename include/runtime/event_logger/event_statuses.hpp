@@ -9,7 +9,8 @@ enum class EventCompletionStatus
     NOT_FOUND,
     PENDING,
     APPENDED,
-    OUTCOME_UNKNOWN
+    OUTCOME_UNKNOWN,
+    TERMINAL_FAILURE
 };
 
 enum class EventSubmissionStatus

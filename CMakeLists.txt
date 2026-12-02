@@ -37,6 +37,8 @@ add_library(runtime
     src/event_logger/in_memory_event_storage.cpp
     src/event_logger/global_cooldown_controller.cpp
     src/event_logger/event_logger.cpp
+    src/environment_integration/environment_integration.cpp
+    src/simulated_environment/warehouse_environment_integration_factory.cpp
 )
 
 target_include_directories(runtime
@@ -72,6 +74,9 @@ add_library(tests OBJECT
     tests/simulated_environment/warehouse_environment_verifier_compile_time_test.cpp
     tests/execution/execution_authorization_compile_test.cpp
     tests/execution/action_executor_compile_time_test.cpp
+    tests/integration/environment_integration_contract_compile_time_test.cpp
+    tests/event_logger/execution_authorization_intent_event_compile_time_test.cpp
+    tests/event_logger/event_logger_runtime_service_compile_time_test.cpp
 )
 
 target_include_directories(tests

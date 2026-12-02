@@ -62,6 +62,10 @@ runtime::environment::PreconditionsCheckResult checkSkuAndLocation(const runtime
 
 } // namespace
 
+WarehouseEnvironmentValidator::WarehouseEnvironmentValidator(const WarehouseSimulator& simulator) noexcept : simulator_(simulator)
+{
+}
+
 runtime::environment::RequestValidationResult WarehouseEnvironmentValidator::validateRequest(const runtime::ActionIntent& intent) const
 {
     runtime::environment::RequestValidationResult result;

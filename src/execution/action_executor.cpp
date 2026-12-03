@@ -1,5 +1,6 @@
 #include "runtime/execution/action_executor.hpp"
 #include "runtime/environment/environment_integration_configuration_error.hpp"
+#include "runtime/execution/execution_request.hpp"
 
 namespace runtime::execution
 {

@@ -23,6 +23,8 @@
 #include "attempt_status_update_authorization.hpp"
 #include "operation_snapshot.hpp"
 #include "runtime/common/action_intent.hpp"
+#include "verification_outcome_update_result.hpp"
+#include "verification_status_update_authorization.hpp"
 
 namespace runtime
 {
@@ -102,6 +104,9 @@ public:
 
     // Controlled attempt status update
     AttemptUpdateResult tryUpdateAttemptStatus(AttemptStatusUpdateAuthorization& authorization);
+
+    // Controlled verification-outcome update
+    VerificationOutcomeUpdateResult tryUpdateVerificationOutcome(VerificationStatusUpdateAuthorization& authorization);
 
     LifecycleTransitionResult tryTransitionLifecycleState(LifecycleAuthorization& authorization);
 

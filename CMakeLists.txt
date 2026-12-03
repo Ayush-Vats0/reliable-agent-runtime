@@ -14,6 +14,7 @@ add_library(runtime
     src/operation/attempt_creation_authorization.cpp
     src/operation/attempt_status_update_authorization.cpp
     src/operation/execution_authorization.cpp
+    src/operation/verification_status_update_authorization.cpp
     src/restriction_registry/restriction_record.cpp
     src/restriction_registry/restriction_activation_authorization.cpp
     src/restriction_registry/restriction_release_authorization.cpp
@@ -77,6 +78,7 @@ add_library(tests OBJECT
     tests/integration/environment_integration_contract_compile_time_test.cpp
     tests/event_logger/execution_authorization_intent_event_compile_time_test.cpp
     tests/event_logger/event_logger_runtime_service_compile_time_test.cpp
+    tests/operation/verification_status_update_authorization_compile_time_test.cpp
 )
 
 target_include_directories(tests

@@ -1,3 +1,9 @@
+#include "runtime/event_logger/execution_authorization_intent_event.hpp"
+#include "runtime/event_logger/event_data.hpp"
+#include "runtime/event_logger/event_domain.hpp"
+#include "runtime/event_logger/event_source.hpp"
+#include "runtime/event_logger/execution_authorization_intent_event.hpp"
+#include "runtime/event_logger/event_statuses.hpp"
 #include "runtime/runtime_controller/runtime_controller.hpp"
 #include "runtime/runtime_controller/action_processing_result.hpp"
 #include "runtime/operation/operation_factory.hpp"
@@ -9,9 +15,21 @@
 #include "runtime/operation/attempt_creation_result.hpp"
 #include "runtime/operation/operation_failure_kind.hpp"
 #include "runtime/environment/environment_integration_configuration_error.hpp"
+#include "runtime/operation/attempt_status_update_authorization.hpp"
+#include "runtime/operation/attempt_update_result.hpp"
+#include "runtime/operation/execution_status.hpp"
+#include "runtime/execution/execution_authorization.hpp"
+#include "runtime/execution/execution_request.hpp"
+#include "runtime/execution/execution_result.hpp"
+#include "runtime/execution/execution_outcome.hpp"
+#include "runtime/operation/verification_status_update_authorization.hpp"
 #include <string>
 #include <optional>
 #include <utility>
+#include <stdexcept>
+#include <unordered_set>
+#include <variant>
+#include <algorithm>
 
 namespace runtime
 {
@@ -1058,9 +1076,256 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
-            result.status = ActionProcessingStatus::OPERATION_ACCEPTED;
+            // Stage 10: Create and retain the required
+            // pre-execution authorization-intent event.
 
-            return result;
+            std::optional<PendingEvent> pending_event{};
+
+            try
+            {
+                EventData event_data{
+                    EventDomain::RUNTIME,
+                    EventSource::RUNTIME_CONTROLLER,
+                    ExecutionAuthorizationIntentEvent{
+                        *operation_id,
+                        *generated_attempt_id,
+                        1
+                    }
+                };
+
+                pending_event.emplace(
+                    event_logger_service_.createEvent(std::move(event_data))
+                );
+            }
+            catch (...)
+            {
+                // The Operation remains READY.
+                // No execution authorization may be issued.
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back(
+                    "PRE_EXECUTION_EVENT_CREATION_EXCEPTION"
+                );
+
+                return result;
+            }
+
+            // Stage 11: Retain the PendingEvent and establish
+            // deterministic barrier traversal order.
+
+            const std::string operation_key = operation_id->getValue();
+
+            if (pending_pre_execution_barriers_.find(operation_key) !=
+                pending_pre_execution_barriers_.end())
+            {
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back(
+                    "PRE_EXECUTION_BARRIER_DUPLICATE_OPERATION_ID"
+                );
+
+                return result;
+            }
+
+            decltype(pending_pre_execution_barriers_)::iterator barrier_iterator;
+
+            try
+            {
+                const auto insertion_result =
+                    pending_pre_execution_barriers_.try_emplace(
+                        operation_key,
+                        PendingPreExecutionBarrier{
+                            std::move(*pending_event)
+                        }
+                    );
+
+                if (!insertion_result.second)
+                {
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back(
+                        "PRE_EXECUTION_BARRIER_MAP_INSERTION_INCONSISTENT"
+                    );
+
+                    return result;
+                }
+
+                barrier_iterator = insertion_result.first;
+            }
+            catch (...)
+            {
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back(
+                    "PRE_EXECUTION_BARRIER_MAP_INSERTION_EXCEPTION"
+                );
+
+                return result;
+            }
+
+            // The map is authoritative. If ordered insertion fails,
+            // roll back the map entry so the containers cannot drift.
+
+            try
+            {
+                pending_barrier_order_.push_back(operation_key);
+            }
+            catch (...)
+            {
+                pending_pre_execution_barriers_.erase(barrier_iterator);
+
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back(
+                    "PRE_EXECUTION_BARRIER_ORDER_INSERTION_EXCEPTION"
+                );
+
+                return result;
+            }
+
+            // Stage 12: Submit the retained event.
+            // The same PendingEvent must be reused for every retry.
+
+            EventSubmissionResult submission_result{EventSubmissionStatus::SUBMISSION_FAILED};
+
+            bool submission_exception = false;
+
+            try
+            {
+                submission_result = event_logger_service_.submit(barrier_iterator->second.event);
+            }
+            catch (...)
+            {
+                submission_exception = true;
+            }
+
+            if (submission_exception)
+            {
+                barrier_iterator->second.state = PreExecutionBarrierState::SUBMISSION_REQUIRED;
+
+                result.status = ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING;
+
+                result.reason_codes.push_back("PRE_EXECUTION_EVENT_SUBMISSION_EXCEPTION");
+
+                return result;
+            }
+
+            switch (submission_result.status)
+            {
+                case EventSubmissionStatus::QUEUED:
+                case EventSubmissionStatus::ALREADY_QUEUED:
+                {
+                    barrier_iterator->second.state = PreExecutionBarrierState::APPEND_PENDING;
+
+                    result.status = ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING;
+
+                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_APPEND_NOT_CONFIRMED");
+
+                    return result;
+                }
+
+                case EventSubmissionStatus::SUBMISSION_FAILED:
+                {
+                    barrier_iterator->second.state = PreExecutionBarrierState::SUBMISSION_REQUIRED;
+
+                    result.status = ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING;
+
+                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_SUBMISSION_NOT_ACCEPTED");
+
+                    return result;
+                }
+
+                case EventSubmissionStatus::ALREADY_APPENDED:
+                {
+                    EventCompletionStatus completion_status{EventCompletionStatus::NOT_FOUND};
+
+                    try
+                    {
+                        completion_status = event_logger_service_.getCompletionStatus(barrier_iterator->second.event.getEventId());
+                    }
+                    catch (...)
+                    {
+                        barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                        result.reason_codes.push_back("PRE_EXECUTION_EVENT_COMPLETION_QUERY_EXCEPTION");
+
+                        return result;
+                    }
+
+                    switch (completion_status)
+                    {
+                        case EventCompletionStatus::APPENDED:
+                        {
+                            barrier_iterator->second.state = PreExecutionBarrierState::APPEND_CONFIRMED;
+
+                            result.status = ActionProcessingStatus::OPERATION_ACCEPTED;
+
+                            return result;
+                        }
+
+                        case EventCompletionStatus::PENDING:
+                        case EventCompletionStatus::OUTCOME_UNKNOWN:
+                        {
+                            barrier_iterator->second.state = PreExecutionBarrierState::APPEND_PENDING;
+
+                            result.status = ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING;
+
+                            result.reason_codes.push_back("PRE_EXECUTION_EVENT_APPEND_NOT_CONFIRMED");
+
+                            return result;
+                        }
+
+                        case EventCompletionStatus::NOT_FOUND:
+                        case EventCompletionStatus::TERMINAL_FAILURE:
+                        default:
+                        {
+                            barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                            result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                            result.reason_codes.push_back("PRE_EXECUTION_EVENT_COMPLETION_STATE_INCONSISTENT");
+
+                            return result;
+                        }
+                    }
+                }
+
+                case EventSubmissionStatus::INVALID_EVENT:
+                {
+                    barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_INVALID");
+
+                    return result;
+                }
+
+                case EventSubmissionStatus::EVENT_ID_CONFLICT:
+                {
+                    barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_ID_CONFLICT");
+
+                    return result;
+                }
+
+                default:
+                {
+                    barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_SUBMISSION_RESULT_INVALID");
+
+                    return result;
+                }
+            }
+
 
         }
 
@@ -1119,6 +1384,650 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             return result;
         }
     }
+
+}
+
+AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
+{
+    AdvancePendingOperationsResult result{};
+
+    // Step 1: Validate the consistency of the ordered barrier index.
+
+    std::unordered_set<std::string> ordered_keys{};
+
+    ordered_keys.reserve(pending_barrier_order_.size());
+
+    for (const std::string& operation_key : pending_barrier_order_)
+    {
+        if (!ordered_keys.insert(operation_key).second)
+        {
+            throw std::logic_error("Duplicate OperationId in pending barrier order.");
+        }
+
+        if (pending_pre_execution_barriers_.find(operation_key) == pending_pre_execution_barriers_.end())
+        {
+            throw std::logic_error("Pending barrier order references a missing barrier.");
+        }
+    }
+
+    if (ordered_keys.size() != pending_pre_execution_barriers_.size())
+    {
+        throw std::logic_error("Pending barrier map and order index are inconsistent.");
+    }
+
+    // Helper: translate Logger completion into barrier state.
+    auto applyCompletionStatus = [](PendingPreExecutionBarrier& barrier, EventCompletionStatus completion_status)
+    {
+        switch (completion_status)
+        {
+            case EventCompletionStatus::APPENDED:
+            {
+                barrier.state = PreExecutionBarrierState::APPEND_CONFIRMED;
+                break;
+            }
+
+            case EventCompletionStatus::PENDING:
+            case EventCompletionStatus::OUTCOME_UNKNOWN:
+            {
+                barrier.state = PreExecutionBarrierState::APPEND_PENDING;
+                break;
+            }
+
+            case EventCompletionStatus::NOT_FOUND:
+            {
+                barrier.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+                break;
+            }
+
+            case EventCompletionStatus::TERMINAL_FAILURE:
+            {
+                barrier.state = PreExecutionBarrierState::TERMINAL_FAILURE;
+                break;
+            }
+
+            default:
+            {
+                barrier.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+                break;
+            }
+        }
+    };
+
+    // Step 2: Retry submissions in deterministic OperationId order.
+
+    for (const std::string& operation_key : pending_barrier_order_)
+    {
+        PendingPreExecutionBarrier& barrier = pending_pre_execution_barriers_.at(operation_key);
+
+        if (barrier.state != PreExecutionBarrierState::SUBMISSION_REQUIRED)
+        {
+            continue;
+        }
+
+        const EventSubmissionResult submission_result = event_logger_service_.submit(barrier.event);
+
+        const auto& event_payload = std::get<ExecutionAuthorizationIntentEvent>(barrier.event.getData().payload);
+
+        result.submission_results.push_back(PreExecutionEventSubmissionResult{event_payload.operation_id, submission_result});
+
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+            {
+                barrier.state = PreExecutionBarrierState::APPEND_PENDING;
+
+                break;
+            }
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+            {
+                const EventCompletionStatus completion_status = event_logger_service_.getCompletionStatus(barrier.event.getEventId());
+
+                applyCompletionStatus(barrier, completion_status);
+
+                break;
+            }
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+            {
+                // The same PendingEvent must be submitted again.
+                // Do not create a replacement EventId.
+                barrier.state = PreExecutionBarrierState::SUBMISSION_REQUIRED;
+
+                break;
+            }
+
+            case EventSubmissionStatus::INVALID_EVENT:
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+            {
+                barrier.state = PreExecutionBarrierState::TERMINAL_FAILURE;
+
+                break;
+            }
+
+            default:
+            {
+                barrier.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+
+                break;
+            }
+        }
+    }
+
+    // Step 3: Reconcile the Logger FIFO head first.
+
+    result.reconciliation_result.emplace(event_logger_service_.reconcileHead());
+
+    switch (result.reconciliation_result->status)
+    {
+        case EventReconciliationStatus::NO_PENDING_EVENT:
+        case EventReconciliationStatus::HEAD_NOT_UNRESOLVED:
+        {
+            // No unresolved head requires reconciliation.
+            // Process at most one FIFO event in this advancement.
+            result.append_attempt_result.emplace(event_logger_service_.processNext(clock_.now()));
+
+            break;
+        }
+
+        case EventReconciliationStatus::RECONCILED_APPENDED:
+        case EventReconciliationStatus::REQUEUED:
+        case EventReconciliationStatus::OUTCOME_UNKNOWN:
+        case EventReconciliationStatus::EVENT_ID_CONFLICT:
+        case EventReconciliationStatus::LOGGER_STATE_ERROR:
+        {
+            // Do not attempt a fresh append in this call.
+            break;
+        }
+
+        default:
+        {
+            // Unknown reconciliation result: fail closed.
+            break;
+        }
+    }
+
+    // Step 4: Refresh completion states for pending barriers.
+
+    for (const std::string& operation_key : pending_barrier_order_)
+    {
+        PendingPreExecutionBarrier& barrier = pending_pre_execution_barriers_.at(operation_key);
+
+        if (barrier.state != PreExecutionBarrierState::APPEND_PENDING)
+        {
+            continue;
+        }
+
+        const EventCompletionStatus completion_status = event_logger_service_.getCompletionStatus(barrier.event.getEventId());
+
+        applyCompletionStatus(barrier, completion_status);
+    }
+
+    // Step 5: Capture an ordered snapshot before removing
+    // barriers that are about to be handed off for execution.
+
+    result.barriers.reserve(pending_barrier_order_.size());
+
+    std::vector<std::string> confirmed_operation_keys{};
+
+    confirmed_operation_keys.reserve(pending_barrier_order_.size());
+
+    for (const std::string& operation_key : pending_barrier_order_)
+    {
+        const PendingPreExecutionBarrier& barrier = pending_pre_execution_barriers_.at(operation_key);
+
+        const auto& event_payload = std::get<ExecutionAuthorizationIntentEvent>(barrier.event.getData().payload);
+
+        result.barriers.push_back(PreExecutionBarrierSnapshot{event_payload.operation_id, barrier.state});
+
+        if (barrier.state == PreExecutionBarrierState::APPEND_CONFIRMED)
+        {
+            confirmed_operation_keys.push_back(operation_key);
+        }
+    }
+
+    // Reserve result capacity before invoking any environment action.
+    result.execution_results.reserve(confirmed_operation_keys.size());
+
+    // Step 6: Process confirmed barriers in deterministic order.
+    //
+    // Each confirmed barrier is a one-time handoff.
+    // Once handed off, it is removed from both Runtime-owned
+    // containers and cannot authorize another dispatch.
+
+    for (const std::string& operation_key : confirmed_operation_keys)
+    {
+        auto barrier_iterator = pending_pre_execution_barriers_.find(operation_key);
+
+        if (barrier_iterator == pending_pre_execution_barriers_.end())
+        {
+            throw std::logic_error("Confirmed pre-execution barrier disappeared before dispatch.");
+        }
+
+        const auto& event_payload = std::get<ExecutionAuthorizationIntentEvent>(barrier_iterator->second.event.getData().payload);
+
+        const OperationId& operation_id = event_payload.operation_id;
+        const AttemptId& attempt_id = event_payload.attempt_id;
+        const std::uint32_t attempt_number = event_payload.attempt_number;
+
+        // The map key must identify the same Operation as the event.
+        if (operation_id.getValue() != operation_key)
+        {
+            throw std::logic_error("Pre-execution barrier key does not match its OperationId.");
+        }
+
+        // Step 6.1: Retrieve the registered Operation.
+
+        Operation* operation = nullptr;
+
+        try
+        {
+            operation = operation_registry_.findOperation(operation_id);
+        }
+        catch (...)
+        {
+            throw std::logic_error("OperationRegistry lookup failed for a confirmed barrier.");
+        }
+
+        if (operation == nullptr)
+        {
+            throw std::logic_error("Confirmed barrier references an unregistered Operation.");
+        }
+
+        // Step 6.2: Validate Operation identity and lifecycle.
+
+        if (operation->getOperationId() != operation_id)
+        {
+            throw std::logic_error("Registered Operation identity does not match its barrier.");
+        }
+
+        if (operation->getLifecycleState() != LifecycleState::READY)
+        {
+            throw std::logic_error("Operation is not READY when its pre-execution barrier opens.");
+        }
+
+        if (operation->getAttemptCount() != 1)
+        {
+            throw std::logic_error("Initial execution requires exactly one registered attempt.");
+        }
+
+        // Step 6.3: Retrieve and validate the first attempt.
+
+        const auto attempt_snapshot = operation->findAttempt(attempt_id);
+
+        if (!attempt_snapshot.has_value())
+        {
+            throw std::logic_error("Confirmed barrier references an attempt that does not exist.");
+        }
+
+        if (attempt_snapshot->operation_id != operation_id || attempt_snapshot->attempt_id != attempt_id || attempt_snapshot->attempt_number != attempt_number ||
+            attempt_snapshot->attempt_number != 1 || attempt_snapshot->status != ExecutionStatus::NOT_STARTED)
+        {
+            throw std::logic_error("Initial execution attempt does not match its confirmed barrier.");
+        }
+
+        // Step 6.4: Obtain the Operation-owned validated action.
+
+        const auto& validated_action = operation->getValidatedAction();
+
+        if (!validated_action)
+        {
+            throw std::logic_error("Operation has no validated action for execution.");
+        }
+
+        // Step 6.5: Construct all requests and authorizations
+        // before mutating Operation state.
+        //
+        // RuntimeController is the sole issuer of these tokens.
+
+        execution::ExecutionRequest execution_request{operation_id, attempt_id, attempt_number, validated_action};
+
+        ExecutionAuthorization execution_authorization{operation_id, attempt_id, attempt_number, validated_action};
+
+        AttemptStatusUpdateAuthorization attempt_authorization{operation_id, attempt_id, ExecutionStatus::NOT_STARTED, ExecutionStatus::PENDING};
+
+        LifecycleAuthorization lifecycle_authorization{operation_id, LifecycleState::READY, LifecycleState::EXECUTING};
+
+        // Step 6.6: Authorize NOT_STARTED -> PENDING.
+
+        const AttemptUpdateResult attempt_update_result = operation->tryUpdateAttemptStatus(attempt_authorization);
+
+        if (attempt_update_result != AttemptUpdateResult::UPDATED)
+        {
+            throw std::logic_error("Runtime could not transition the initial attempt to PENDING.");
+        }
+
+        // Step 6.7: Authorize READY -> EXECUTING.
+
+        const LifecycleTransitionResult lifecycle_result = operation->tryTransitionLifecycleState(lifecycle_authorization);
+
+        if (lifecycle_result != LifecycleTransitionResult::TRANSITIONED)
+        {
+            // The attempt transition has already succeeded.
+            // Do not invent a rollback transition.
+            // This is an internal coordination failure.
+            throw std::logic_error("Operation lifecycle transition to EXECUTING failed after its attempt became PENDING.");
+        }
+
+        // Confirm both resulting states before handing off execution.
+
+        if (operation->getLifecycleState() != LifecycleState::EXECUTING)
+        {
+            throw std::logic_error("Operation did not retain the EXECUTING lifecycle state.");
+        }
+
+        const auto updated_attempt = operation->findAttempt(attempt_id);
+
+        if (!updated_attempt.has_value() || updated_attempt->status != ExecutionStatus::PENDING)
+        {
+            throw std::logic_error("Execution attempt did not retain the PENDING status.");
+        }
+
+        // Step 6.8: Remove the barrier before invoking ActionExecutor.
+        //
+        // This makes the handoff one-time even if execution
+        // encounters an exception or an uncertain outcome.
+
+        const auto order_iterator = std::find(pending_barrier_order_.begin(), pending_barrier_order_.end(), operation_key);
+
+        if (order_iterator == pending_barrier_order_.end())
+        {
+            throw std::logic_error("Confirmed barrier is missing from its ordered index.");
+        }
+
+        pending_barrier_order_.erase(order_iterator);
+        pending_pre_execution_barriers_.erase(barrier_iterator);
+
+        // Step 6.9: Invoke the ActionExecutor.
+        //
+        // ActionExecutor consumes the authorization before
+        // crossing the Environment Execution Port boundary.
+
+        execution::ExecutionResult execution_result = action_executor_.execute(execution_request, execution_authorization);
+
+        // Step 6.10: Validate the returned execution result.
+
+        if (execution_result.operationId() != operation_id || execution_result.attemptId() != attempt_id)
+        {
+            throw std::logic_error("ActionExecutor returned an ExecutionResult for a different operation or attempt.");
+        }
+
+        // The environment call has completed, but Runtime must
+        // revalidate its own state before accepting the result.
+
+        if (operation->getLifecycleState() != LifecycleState::EXECUTING)
+        {
+            throw std::logic_error("Operation lifecycle changed unexpectedly while execution was in progress.");
+        }
+
+        const auto current_attempt = operation->findAttempt(attempt_id);
+
+        if (!current_attempt.has_value() || current_attempt->operation_id != operation_id || current_attempt->attempt_id != attempt_id ||
+            current_attempt->attempt_number != attempt_number || current_attempt->status != ExecutionStatus::PENDING)
+        {
+            throw std::logic_error("Execution attempt changed unexpectedly while execution was in progress.");
+        }
+
+
+        // Step 6.11: Map the execution outcome to the
+        // corresponding attempt and lifecycle transitions.
+
+        ExecutionStatus requested_attempt_status{ExecutionStatus::PENDING};
+        LifecycleState requested_lifecycle_state{LifecycleState::EXECUTING};
+
+        switch (execution_result.outcome())
+        {
+               case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
+               {
+                    requested_attempt_status = ExecutionStatus::SUCCEEDED;
+                    requested_lifecycle_state = LifecycleState::VERIFYING;
+                    break;
+               }
+
+               case execution::ExecutionOutcome::CONFIRMED_FAILURE:
+               {
+                    requested_attempt_status = ExecutionStatus::FAILED;
+                    requested_lifecycle_state = LifecycleState::RECOVERING;
+                    break;
+               }
+
+               case execution::ExecutionOutcome::UNKNOWN:
+               {
+                    requested_attempt_status = ExecutionStatus::UNKNOWN;
+                    requested_lifecycle_state = LifecycleState::RECONCILING;
+                    break;
+               }
+
+               case execution::ExecutionOutcome::PENDING:
+               {
+                  // No authoritative execution outcome is available.
+                  // Preserve the attempt as PENDING.
+                  // Move the Operation to RECONCILING.
+                  // Actual reconciliation is deferred.
+
+                  LifecycleAuthorization pending_lifecycle_authorization{operation_id, LifecycleState::EXECUTING, LifecycleState::RECONCILING};
+
+                  const LifecycleTransitionResult pending_lifecycle_update = operation->tryTransitionLifecycleState(pending_lifecycle_authorization);
+
+                  if (pending_lifecycle_update != LifecycleTransitionResult::TRANSITIONED)
+                  {
+                     throw std::logic_error("Operation lifecycle transition to RECONCILING failed after a PENDING execution result.");
+                  }
+
+                  if (operation->getLifecycleState() != LifecycleState::RECONCILING)
+                  {
+                     throw std::logic_error("Operation did not retain the RECONCILING lifecycle state after a PENDING execution result.");
+                  }
+
+                  const auto pending_attempt = operation->findAttempt(attempt_id);
+
+                  if (!pending_attempt.has_value() || pending_attempt->status != ExecutionStatus::PENDING)
+                  {
+                      throw std::logic_error("Execution attempt did not retain PENDING status after a PENDING execution result.");
+                  }
+
+                  result.execution_results.push_back(std::move(execution_result));
+                  continue;
+               }
+
+                default:
+                {
+                      throw std::logic_error("ActionExecutor returned an invalid execution outcome.");
+                }
+           }
+
+        // Step 6.12: Issue separate Runtime-owned authorizations.
+        //
+        // RuntimeController remains the sole authority for both
+        // the attempt-status update and lifecycle transition.
+
+        AttemptStatusUpdateAuthorization result_attempt_authorization{operation_id, attempt_id, ExecutionStatus::PENDING, requested_attempt_status};
+
+        LifecycleAuthorization result_lifecycle_authorization{operation_id, LifecycleState::EXECUTING, requested_lifecycle_state};
+
+        // Step 6.13: Update the attempt first.
+
+        const AttemptUpdateResult result_attempt_update = operation->tryUpdateAttemptStatus(result_attempt_authorization);
+
+        if (result_attempt_update != AttemptUpdateResult::UPDATED)
+        {
+            throw std::logic_error("Runtime could not update the execution attempt from PENDING.");
+        }
+
+        // Step 6.14: Update the Operation lifecycle second.
+
+        const LifecycleTransitionResult result_lifecycle_update = operation->tryTransitionLifecycleState(result_lifecycle_authorization);
+
+        if (result_lifecycle_update != LifecycleTransitionResult::TRANSITIONED)
+        {
+            // The attempt update has already succeeded.
+            // Do not invent a rollback transition.
+            // This is an internal coordination failure.
+
+            throw std::logic_error("Operation lifecycle transition failed after its execution attempt was updated.");
+        }
+
+        // Step 6.15: Verify both resulting states.
+
+        if (operation->getLifecycleState() != requested_lifecycle_state)
+        {
+            throw std::logic_error("Operation did not retain the requested post-execution lifecycle state.");
+        }
+
+        const auto verified_attempt = operation->findAttempt(attempt_id);
+
+        if (!verified_attempt.has_value() || verified_attempt->operation_id != operation_id || verified_attempt->attempt_id != attempt_id ||
+            verified_attempt->attempt_number != attempt_number || verified_attempt->status != requested_attempt_status)
+        {
+            throw std::logic_error("Execution attempt did not retain the requested post-execution status.");
+        }
+
+        // Step 6.16: Verify confirmed execution success.
+        //
+        // Execution success is not equivalent to expected-outcome
+        // success. The EnvironmentVerifier evaluates the evidence.
+
+        if (execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_SUCCESS)
+        {
+           if (operation->getLifecycleState() != LifecycleState::VERIFYING)
+           {
+              throw std::logic_error("Confirmed execution success requires the Operation to be in VERIFYING.");
+           }
+
+           const auto& expected_outcome = operation->getValidatedExpectedOutcome();
+
+           if (!expected_outcome)
+           {
+              throw std::logic_error("Operation is missing its validated expected outcome during verification.");
+           }
+
+           verification::VerificationResult verification_result = environment_integration_->verifier().verify(execution_result.operationId(),
+           execution_result.attemptId(), *expected_outcome, execution_result.evidence());
+
+          // Validate the verifier's returned identity.
+          if (verification_result.operationId() != execution_result.operationId() || verification_result.attemptId() != execution_result.attemptId())
+          {
+              throw std::logic_error("EnvironmentVerifier returned a VerificationResult for a different operation or attempt.");
+          }
+
+          // Determine the lifecycle disposition.
+          //
+          // Recovery and Reconciliation are deferred components.
+          // At this stage, only MATCH produces a lifecycle transition.
+
+          LifecycleState requested_verification_state{LifecycleState::VERIFYING};
+
+          bool requires_lifecycle_transition{false};
+
+          switch (verification_result.outcome())
+          {
+              case verification::VerificationOutcome::MATCH:
+              {
+                  requested_verification_state = LifecycleState::COMPLETED;
+                  requires_lifecycle_transition = true;
+                  break;
+              }
+
+              case verification::VerificationOutcome::MISMATCH:
+              {
+                  // Retain the verification result.
+                  // Recovery disposition is deferred.
+                  break;
+              }
+
+              case verification::VerificationOutcome::UNABLE_TO_VERIFY:
+              {
+                  // Retain the verification result.
+                  // Reconciliation is deferred.
+                  break;
+              }
+
+              case verification::VerificationOutcome::ERROR:
+              {
+                  // Preserve the confirmed execution status.
+                  // Verification processing error handling is deferred.
+                  break;
+              }
+
+              case verification::VerificationOutcome::NOT_APPLICABLE:
+              {
+                  throw std::logic_error("EnvironmentVerifier returned NOT_APPLICABLE for a confirmed successful execution.");
+              }
+
+              default:
+              {
+                  throw std::logic_error("EnvironmentVerifier returned an invalid verification outcome.");
+              }
+          }
+
+           // Retain the latest verification outcome in the owning attempt.
+          //
+          // RuntimeController issues the authorization.
+          // Operation validates and consumes it.
+          // ExecutionAttempt owns the retained outcome.
+
+          const auto verification_attempt = operation->findAttempt(attempt_id);
+
+          if (!verification_attempt.has_value())
+          {
+              throw std::logic_error("Operation could not locate its attempt during verification-result retention.");
+          }
+
+          if (verification_attempt->operation_id != operation_id || verification_attempt->attempt_id != attempt_id)
+          {
+              throw std::logic_error("Operation returned an inconsistent attempt snapshot during verification-result retention.");
+          }
+
+          VerificationStatusUpdateAuthorization verification_authorization{operation_id, attempt_id, verification_attempt->verification_outcome,
+              verification_result.outcome()};
+
+          const VerificationOutcomeUpdateResult verification_update = operation->tryUpdateVerificationOutcome(verification_authorization);
+
+          if (verification_update != VerificationOutcomeUpdateResult::UPDATED)
+          {
+              throw std::logic_error("Runtime could not retain the latest verification outcome in the execution attempt.");
+          }
+
+          // Verify the retained value through a detached snapshot.
+
+          const auto updated_verification_attempt = operation->findAttempt(attempt_id);
+
+          if (!updated_verification_attempt.has_value() || updated_verification_attempt->verification_outcome != verification_result.outcome())
+          {
+              throw std::logic_error("Execution attempt did not retain the requested verification outcome.");
+          }
+
+           if (requires_lifecycle_transition)
+           {
+               // Existing LifecycleAuthorization construction,
+               // tryTransitionLifecycleState(), and postcondition check.
+
+               // RuntimeController remains the sole lifecycle authorization authority.
+               LifecycleAuthorization verification_lifecycle_authorization{execution_result.operationId(), LifecycleState::VERIFYING, requested_verification_state};
+
+               const LifecycleTransitionResult verification_transition = operation->tryTransitionLifecycleState(verification_lifecycle_authorization);
+
+               if (verification_transition != LifecycleTransitionResult::TRANSITIONED)
+               {
+                  throw std::logic_error("Operation lifecycle transition failed during verification-result processing.");
+               }
+
+               if (operation->getLifecycleState() != requested_verification_state)
+               {
+                  throw std::logic_error("Operation did not retain the requested verification lifecycle state.");
+               }
+            }
+
+          result.verification_results.push_back(std::move(verification_result));
+      }
+
+     // Step 6.17: Retain the original execution result and its evidence.
+     result.execution_results.push_back(std::move(execution_result));
+
+    }
+
+    return result;
 
 }
 

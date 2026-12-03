@@ -1,0 +1,18 @@
+#ifndef VERIFICATION_OUTCOME_UPDATE_RESULT_HPP
+#define VERIFICATION_OUTCOME_UPDATE_RESULT_HPP
+
+namespace runtime
+{
+
+enum class VerificationOutcomeUpdateResult
+{
+    UPDATED,
+    AUTHORIZATION_ALREADY_USED,
+    OPERATION_MISMATCH,
+    ATTEMPT_NOT_FOUND,
+    STALE_AUTHORIZATION
+};
+
+}
+
+#endif

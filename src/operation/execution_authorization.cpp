@@ -10,7 +10,7 @@ ExecutionAuthorization::ExecutionAuthorization(const OperationId& operation_id, 
     std::shared_ptr<const common::ValidatedAction> validated_action)
     : operation_id(operation_id), attempt_id(attempt_id), attempt_number(attempt_number), validated_action(std::move(validated_action)), consumed(false)
 {
-    if (attempt_number == 0)
+    if (this->attempt_number == 0)
     {
         throw std::invalid_argument("ExecutionAuthorization requires a positive attempt number");
     }
@@ -52,4 +52,4 @@ bool ExecutionAuthorization::tryConsume()
     return true;
 }
 
-}
+} // namespace runtime

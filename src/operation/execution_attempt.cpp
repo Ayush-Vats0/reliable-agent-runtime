@@ -34,6 +34,11 @@ ExecutionStatus ExecutionAttempt::getStatus() const
     return status;
 }
 
+const std::optional<verification::VerificationOutcome>& ExecutionAttempt::getVerificationOutcome() const
+{
+    return verification_outcome;
+}
+
 bool ExecutionAttempt::tryUpdateStatus(ExecutionStatus new_status)
 {
     switch (status)
@@ -68,6 +73,18 @@ bool ExecutionAttempt::tryUpdateStatus(ExecutionStatus new_status)
     }
 
     return false;
+}
+
+bool ExecutionAttempt::tryUpdateVerificationOutcome(const std::optional<verification::VerificationOutcome>& expected_outcome,
+     verification::VerificationOutcome requested_outcome)
+{
+    if (verification_outcome != expected_outcome)
+    {
+        return false;
+    }
+
+    verification_outcome = requested_outcome;
+    return true;
 }
 
 }

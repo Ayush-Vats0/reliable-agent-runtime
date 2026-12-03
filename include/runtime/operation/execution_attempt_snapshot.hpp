@@ -2,7 +2,8 @@
 #define EXECUTION_ATTEMPT_SNAPSHOT_HPP
 
 #include <cstdint>
-
+#include <optional>
+#include "runtime/verification/verification_outcome.hpp"
 #include "attempt_id.hpp"
 #include "operation_id.hpp"
 #include "execution_status.hpp"
@@ -16,6 +17,7 @@ struct ExecutionAttemptSnapshot
     OperationId operation_id;
     std::uint32_t attempt_number;
     ExecutionStatus status;
+    std::optional<verification::VerificationOutcome> verification_outcome;
 };
 
 }

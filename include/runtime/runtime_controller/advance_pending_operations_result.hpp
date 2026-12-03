@@ -1,11 +1,10 @@
-
 #ifndef ADVANCE_PENDING_OPERATIONS_RESULT_HPP
 #define ADVANCE_PENDING_OPERATIONS_RESULT_HPP
-
+#include "runtime/verification/verification_result.hpp"
 #include "runtime/operation/operation_id.hpp"
 #include "runtime/runtime_controller/pre_execution_barrier_state.hpp"
 #include "runtime/event_logger/event_results.hpp"
-
+#include "runtime/execution/execution_result.hpp"
 #include <optional>
 #include <vector>
 
@@ -33,6 +32,10 @@ struct AdvancePendingOperationsResult final
     std::optional<EventAppendAttemptResult> append_attempt_result{};
 
     std::vector<PreExecutionBarrierSnapshot> barriers{};
+
+    std::vector<execution::ExecutionResult> execution_results{};
+
+    std::vector<verification::VerificationResult> verification_results{};
 };
 
 } // namespace runtime

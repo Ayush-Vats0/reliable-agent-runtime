@@ -223,7 +223,8 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
                       attempt.getAttemptId(),
                       attempt.getOperationId(),
                       attempt.getAttemptNumber(),
-                      attempt.getStatus()
+                      attempt.getStatus(),
+                      attempt.getVerificationOutcome()
                  };
              }
            }
@@ -246,7 +247,8 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
 
            for (const ExecutionAttempt& attempt : attempts)
            {
-               snapshot.attempts.push_back(ExecutionAttemptSnapshot{attempt.getAttemptId(), attempt.getOperationId(), attempt.getAttemptNumber(), attempt.getStatus()});
+              snapshot.attempts.push_back(ExecutionAttemptSnapshot{attempt.getAttemptId(), attempt.getOperationId(), attempt.getAttemptNumber(),
+              attempt.getStatus(), attempt.getVerificationOutcome()});
            }
 
            return snapshot;
@@ -357,5 +359,41 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
           // Step 6: No matching attempt exists.
           return AttemptUpdateResult::ATTEMPT_NOT_FOUND;
       }
+
+      VerificationOutcomeUpdateResult Operation::tryUpdateVerificationOutcome(VerificationStatusUpdateAuthorization& authorization)
+      {
+        // Step 1: Consume authorization.
+        if (!authorization.tryConsume())
+        {
+            return VerificationOutcomeUpdateResult::AUTHORIZATION_ALREADY_USED;
+        }
+
+        // Step 2: Verify Operation identity.
+        if (authorization.getOperationId() != operation_id)
+        {
+           return VerificationOutcomeUpdateResult::OPERATION_MISMATCH;
+        }
+
+       // Step 3: Locate the specified attempt.
+       const AttemptId& attempt_id = authorization.getAttemptId();
+
+       for (ExecutionAttempt& attempt : attempts)
+       {
+           if (attempt.getAttemptId() == attempt_id)
+           {
+            // Step 4: Verify the expected retained outcome
+            // and apply the requested update.
+            if (attempt.tryUpdateVerificationOutcome(authorization.getExpectedOutcome(), authorization.getRequestedOutcome()))
+            {
+                return VerificationOutcomeUpdateResult::UPDATED;
+            }
+
+            return VerificationOutcomeUpdateResult::STALE_AUTHORIZATION;
+           }
+        }
+
+        // Step 5: No matching attempt exists.
+        return VerificationOutcomeUpdateResult::ATTEMPT_NOT_FOUND;
+     }
 
 }

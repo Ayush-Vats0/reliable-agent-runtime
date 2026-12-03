@@ -16,6 +16,7 @@
 #include "runtime/runtime_controller/advance_pending_operations_result.hpp"
 #include <string>
 #include <unordered_map>
+#include <deque>
 
 namespace runtime
 {
@@ -50,6 +51,7 @@ private:
     std::shared_ptr<const environment::EnvironmentIntegration> environment_integration_;
     IEventLoggerRuntimeService& event_logger_service_;
     std::unordered_map<std::string, PendingPreExecutionBarrier> pending_pre_execution_barriers_;
+    std::deque<std::string> pending_barrier_order_;
     RestrictionRegistry& restriction_registry_;
     AdmissionController& admission_controller_;
     OperationRegistry& operation_registry_;

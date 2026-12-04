@@ -1,8 +1,8 @@
-
 #ifndef IN_MEMORY_EVENT_STORAGE_HPP
 #define IN_MEMORY_EVENT_STORAGE_HPP
 
 #include "runtime/event_logger/event_storage.hpp"
+#include "runtime/event_logger/event_history_reader.hpp"
 
 #include <cstddef>
 #include <string>
@@ -12,7 +12,7 @@
 namespace runtime
 {
 
-class InMemoryEventStorage final : public IEventStorage
+class InMemoryEventStorage final : public IEventStorage, public IEventHistoryReader
 {
 private:
     // Authoritative append-only history, ordered by commit.
@@ -32,6 +32,9 @@ public:
 
     [[nodiscard]]
     StoredEventQueryResult query(const PendingEvent& expected_event) const override;
+
+    [[nodiscard]]
+    EventHistorySnapshot getSnapshot() const override;
 };
 
 } // namespace runtime

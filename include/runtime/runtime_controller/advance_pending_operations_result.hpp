@@ -5,6 +5,7 @@
 #include "runtime/runtime_controller/pre_execution_barrier_state.hpp"
 #include "runtime/event_logger/event_results.hpp"
 #include "runtime/execution/execution_result.hpp"
+#include "runtime/restriction_registry/restriction_event_transaction_resolution_result.hpp"
 #include <optional>
 #include <vector>
 
@@ -30,6 +31,8 @@ struct AdvancePendingOperationsResult final
     std::optional<EventReconciliationResult> reconciliation_result{};
 
     std::optional<EventAppendAttemptResult> append_attempt_result{};
+
+    std::optional<RestrictionEventTransactionResolutionResult> restriction_resolution_result{};
 
     std::vector<PreExecutionBarrierSnapshot> barriers{};
 

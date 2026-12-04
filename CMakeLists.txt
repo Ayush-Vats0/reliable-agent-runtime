@@ -38,6 +38,11 @@ add_library(runtime
     src/event_logger/in_memory_event_storage.cpp
     src/event_logger/global_cooldown_controller.cpp
     src/event_logger/event_logger.cpp
+    src/event_logger/event_history_query.cpp
+    src/event_logger/live_event_log_view.cpp
+    src/event_logger/historical_event_records_view.cpp
+    src/event_logger/event_log_terminal_presenter.cpp
+    src/event_logger/event_log_viewer_session.cpp
     src/environment_integration/environment_integration.cpp
     src/simulated_environment/warehouse_environment_integration_factory.cpp
 )
@@ -54,13 +59,13 @@ target_compile_features(runtime
 
 add_library(tests OBJECT
     tests/operation/move_semantics_check.cpp
+    tests/operation/operation_failure_kind_compile_time_test.cpp
     tests/restriction_registry/compile_time_test.cpp
     tests/restriction_registry/foundational_types_check.cpp
     tests/restriction_registry/activation_authorization_compile_time_test.cpp
     tests/restriction_registry/activation_authorization_public_getter_sig_test.cpp
     tests/restriction_registry/restriction_release_authorization_compile_time_test.cpp
     tests/restriction_registry/restriction_release_authorization_public_getter_sig_test.cpp
-    tests/admission_control/policy_result_aggregator_signature_test.cpp
     tests/common/action_intent_compile_time_test.cpp
     tests/simulated_environment/warehouse_payloads_compile_time_test.cpp
     tests/environment/environment_validator_contract_compile_time_test.cpp
@@ -79,6 +84,12 @@ add_library(tests OBJECT
     tests/event_logger/execution_authorization_intent_event_compile_time_test.cpp
     tests/event_logger/event_logger_runtime_service_compile_time_test.cpp
     tests/operation/verification_status_update_authorization_compile_time_test.cpp
+    tests/event_logger/event_history_reader_compile_time_test.cpp
+    tests/event_logger/event_history_query_compile_time_test.cpp
+    tests/event_logger/live_event_log_view_compile_time_test.cpp
+    tests/event_logger/historical_event_records_view_compile_time_test.cpp
+    tests/event_logger/event_log_terminal_presenter_compile_time_test.cpp
+    tests/event_logger/event_log_viewer_session_compile_time_test.cpp
 )
 
 target_include_directories(tests

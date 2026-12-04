@@ -1,5 +1,4 @@
 #include "runtime/event_logger/in_memory_event_storage.hpp"
-
 #include "runtime/event_logger/event_data_comparison.hpp"
 
 #include <cstdint>
@@ -110,6 +109,12 @@ StoredEventQueryResult InMemoryEventStorage::query(const PendingEvent& expected_
     }
 
     return StoredEventQueryResult{StoredEventStatus::PRESENT_CONFLICTING, stored_record};
+}
+
+
+EventHistorySnapshot InMemoryEventStorage::getSnapshot() const
+{
+    return records_;
 }
 
 } // namespace runtime

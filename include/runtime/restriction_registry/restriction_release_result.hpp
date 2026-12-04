@@ -7,6 +7,7 @@ namespace runtime
 enum class RestrictionReleaseResult
 {
     RELEASED,
+    PENDING,
     AUTHORIZATION_ALREADY_USED,
     RESTRICTION_NOT_FOUND,
     AUTHORIZATION_MISMATCH,
@@ -17,6 +18,8 @@ enum class RestrictionReleaseResult
     INVALID_TRANSITION,
     RECORD_INCONSISTENT,
     VERSION_EXHAUSTED,
+    EVENT_SUBMISSION_FAILED,
+    EVENT_ID_CONFLICT,
     EVENT_APPEND_REJECTED,
     EVENT_INVALID
 };

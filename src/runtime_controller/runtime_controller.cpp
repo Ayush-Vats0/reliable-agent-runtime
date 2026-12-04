@@ -153,50 +153,85 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
         return result;
     }
 
-    // Expiration append failures prevent the assessment
+    // Unresolved expiration issues prevent the assessment
     // from being treated as successfully completed.
-    if (!restriction_result.expiration_failures.empty())
+    if (!restriction_result.expiration_issues.empty())
     {
         result.status = ActionProcessingStatus::RESTRICTION_ASSESSMENT_ERROR;
 
-        for (const auto& failure : restriction_result.expiration_failures)
+        for (const auto& issue : restriction_result.expiration_issues)
         {
-            switch (failure.append_result)
-            {
-                case EventAppendResult::REJECTED_BY_POLICY:
+             switch (issue.issue)
+             {
+                case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
                 {
-                    result.reason_codes.push_back("RESTRICTION_EXPIRATION_APPEND_REJECTED");
-
-                    break;
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_SUBMISSION_FAILED");
+                     break;
                 }
 
-                case EventAppendResult::INVALID_EVENT:
+                case RestrictionEventTransactionIssue::INVALID_EVENT:
                 {
-                    result.reason_codes.push_back("RESTRICTION_EXPIRATION_EVENT_INVALID");
-
-                    break;
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_EVENT_INVALID");
+                     break;
                 }
 
-                case EventAppendResult::APPENDED:
+                case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
                 {
-                    // APPENDED cannot consistently appear
-                    // in the expiration-failure collection.
-                    result.reason_codes.push_back("RESTRICTION_EXPIRATION_RESULT_INCONSISTENT");
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_EVENT_ID_CONFLICT");
+                     break;
+                }
 
-                    break;
+                case RestrictionEventTransactionIssue::PENDING:
+                {
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_PENDING_STATE_INCONSISTENT");
+                     break;
+                }
+
+                case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                {
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_OUTCOME_UNKNOWN");
+                     break;
+                }
+
+                case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                {
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_EVENT_NOT_FOUND");
+                     break;
+                }
+
+                case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                {
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_TERMINAL_FAILURE");
+                     break;
+                }
+
+                case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                {
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_STATE_CONFLICT");
+                     break;
                 }
 
                 default:
                 {
-                    result.reason_codes.push_back("RESTRICTION_EXPIRATION_RESULT_INVALID");
-
-                    break;
+                     result.reason_codes.push_back("RESTRICTION_EXPIRATION_ISSUE_INVALID");
+                     break;
                 }
-            }
+             }
         }
 
         return result;
-    }
+     }
+
+     // An uncommitted registration may become an execution-blocking
+     // restriction. Admission must not proceed while its status is unresolved.
+     if (!restriction_result.pending_registrations.empty())
+     {
+        result.status = ActionProcessingStatus::RESTRICTION_ASSESSMENT_ERROR;
+
+        result.reason_codes.push_back("RESTRICTION_REGISTRATION_UNRESOLVED");
+
+        return result;
+     }
 
     // Enforce both the aggregate eligibility result and
     // the per-restriction blocking information.
@@ -1076,6 +1111,37 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
+            auto failReadyOperation = [&](Operation& operation, OperationFailureKind failure_kind, const std::string& failure_detail) -> bool
+            {
+                try
+                {
+                    LifecycleAuthorization authorization{
+                        operation.getOperationId(),
+                        LifecycleState::READY,
+                        LifecycleState::FAILED,
+                        failure_kind,
+                        failure_detail
+                    };
+
+                    const LifecycleTransitionResult transition_result = operation.tryTransitionLifecycleState(authorization);
+
+                    if (transition_result != LifecycleTransitionResult::TRANSITIONED)
+                    {
+                        return false;
+                    }
+
+                    return operation.getLifecycleState() == LifecycleState::FAILED &&
+                           operation.getFailureKind().has_value() &&
+                           *operation.getFailureKind() == failure_kind &&
+                           operation.getFailureDetail().has_value() &&
+                           *operation.getFailureDetail() == failure_detail;
+                }
+                catch (...)
+                {
+                    return false;
+                }
+            };
+
             // Stage 10: Create and retain the required
             // pre-execution authorization-intent event.
 
@@ -1099,13 +1165,12 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
             catch (...)
             {
-                // The Operation remains READY.
-                // No execution authorization may be issued.
+                const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                    "PRE_EXECUTION_EVENT_CREATION_EXCEPTION");
+
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back(
-                    "PRE_EXECUTION_EVENT_CREATION_EXCEPTION"
-                );
+                result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_EVENT_CREATION_EXCEPTION" : "PRE_EXECUTION_EVENT_CREATION_FAILURE_DISPOSITION_FAILED");
 
                 return result;
             }
@@ -1113,16 +1178,34 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             // Stage 11: Retain the PendingEvent and establish
             // deterministic barrier traversal order.
 
-            const std::string operation_key = operation_id->getValue();
+            std::string operation_key{};
 
-            if (pending_pre_execution_barriers_.find(operation_key) !=
-                pending_pre_execution_barriers_.end())
+            try
             {
+                operation_key = operation_id->getValue();
+            }
+            catch (...)
+            {
+                const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                    "PRE_EXECUTION_BARRIER_KEY_CREATION_EXCEPTION");
+
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back(
-                    "PRE_EXECUTION_BARRIER_DUPLICATE_OPERATION_ID"
-                );
+                result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_BARRIER_KEY_CREATION_EXCEPTION"
+                        : "PRE_EXECUTION_BARRIER_KEY_CREATION_FAILURE_DISPOSITION_FAILED");
+
+                return result;
+            }
+
+            if (pending_pre_execution_barriers_.find(operation_key) != pending_pre_execution_barriers_.end())
+            {
+                const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                    "PRE_EXECUTION_BARRIER_DUPLICATE_OPERATION_ID");
+
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_BARRIER_DUPLICATE_OPERATION_ID"
+                    : "PRE_EXECUTION_BARRIER_DUPLICATE_FAILURE_DISPOSITION_FAILED");
 
                 return result;
             }
@@ -1131,21 +1214,18 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
             try
             {
-                const auto insertion_result =
-                    pending_pre_execution_barriers_.try_emplace(
-                        operation_key,
-                        PendingPreExecutionBarrier{
-                            std::move(*pending_event)
-                        }
-                    );
+
+                const auto insertion_result = pending_pre_execution_barriers_.try_emplace(operation_key, PendingPreExecutionBarrier{std::move(*pending_event)});
 
                 if (!insertion_result.second)
                 {
+                    const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                        "PRE_EXECUTION_BARRIER_MAP_INSERTION_INCONSISTENT");
+
                     result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                    result.reason_codes.push_back(
-                        "PRE_EXECUTION_BARRIER_MAP_INSERTION_INCONSISTENT"
-                    );
+                    result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_BARRIER_MAP_INSERTION_INCONSISTENT"
+                            : "PRE_EXECUTION_BARRIER_MAP_INSERTION_FAILURE_DISPOSITION_FAILED");
 
                     return result;
                 }
@@ -1154,11 +1234,13 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
             catch (...)
             {
+                const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                    "PRE_EXECUTION_BARRIER_MAP_INSERTION_EXCEPTION");
+
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back(
-                    "PRE_EXECUTION_BARRIER_MAP_INSERTION_EXCEPTION"
-                );
+                result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_BARRIER_MAP_INSERTION_EXCEPTION"
+                        : "PRE_EXECUTION_BARRIER_MAP_INSERTION_FAILURE_DISPOSITION_FAILED");
 
                 return result;
             }
@@ -1174,11 +1256,13 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             {
                 pending_pre_execution_barriers_.erase(barrier_iterator);
 
+                const bool operation_failed = failReadyOperation(*registered_operation, OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                    "PRE_EXECUTION_BARRIER_ORDER_INSERTION_EXCEPTION");
+
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back(
-                    "PRE_EXECUTION_BARRIER_ORDER_INSERTION_EXCEPTION"
-                );
+                result.reason_codes.push_back(operation_failed ? "PRE_EXECUTION_BARRIER_ORDER_INSERTION_EXCEPTION"
+                        : "PRE_EXECUTION_BARRIER_ORDER_INSERTION_FAILURE_DISPOSITION_FAILED");
 
                 return result;
             }
@@ -1391,6 +1475,16 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 {
     AdvancePendingOperationsResult result{};
 
+    const std::size_t pending_count = pending_barrier_order_.size();
+
+    result.submission_results.reserve(pending_count);
+
+    result.barriers.reserve(pending_count);
+
+    result.execution_results.reserve(pending_count);
+
+    result.verification_results.reserve(pending_count);
+
     // Step 1: Validate the consistency of the ordered barrier index.
 
     std::unordered_set<std::string> ordered_keys{};
@@ -1548,6 +1642,13 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         }
     }
 
+     // Step 3.5: Resolve Registry transactions after Logger advancement.
+     //
+     // RuntimeController owns Logger advancement and reconciliation.
+     // Registry resolution only queries completion status and commits
+     // Registry transitions after confirmed append.
+    result.restriction_resolution_result.emplace(restriction_registry_.resolvePendingEventTransactions());
+
     // Step 4: Refresh completion states for pending barriers.
 
     for (const std::string& operation_key : pending_barrier_order_)
@@ -1567,7 +1668,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
     // Step 5: Capture an ordered snapshot before removing
     // barriers that are about to be handed off for execution.
 
-    result.barriers.reserve(pending_barrier_order_.size());
+    //result.barriers.reserve(pending_barrier_order_.size());
 
     std::vector<std::string> confirmed_operation_keys{};
 
@@ -1588,7 +1689,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
     }
 
     // Reserve result capacity before invoking any environment action.
-    result.execution_results.reserve(confirmed_operation_keys.size());
+    //result.execution_results.reserve(confirmed_operation_keys.size());
 
     // Step 6: Process confirmed barriers in deterministic order.
     //
@@ -1902,8 +2003,20 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
               throw std::logic_error("Operation is missing its validated expected outcome during verification.");
            }
 
-           verification::VerificationResult verification_result = environment_integration_->verifier().verify(execution_result.operationId(),
-           execution_result.attemptId(), *expected_outcome, execution_result.evidence());
+           const auto verification_result = [&]() -> verification::VerificationResult
+           {
+             try
+             {
+                 return environment_integration_->verifier().verify(execution_result.operationId(), execution_result.attemptId(), *expected_outcome,
+                 execution_result.evidence());
+             }
+             catch (...)
+             {
+                 // Preserve confirmed execution status.
+                 // Record verifier exception as a verification ERROR.
+                 return verification::VerificationResult{execution_result.operationId(), execution_result.attemptId(), verification::VerificationOutcome::ERROR};
+             }
+            }();
 
           // Validate the verifier's returned identity.
           if (verification_result.operationId() != execution_result.operationId() || verification_result.attemptId() != execution_result.attemptId())

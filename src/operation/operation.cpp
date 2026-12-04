@@ -127,15 +127,21 @@ bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, Lif
                 return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
             }
         }
-        // READY -> FAILED is reserved for failure of the
-        // required pre-execution event append.
+        // READY -> FAILED is reserved for failures occurring
+        // before execution authorization and environment handoff.
         else if (lifecycle_state == LifecycleState::READY)
         {
-            if (*authorization.getFailureKind() != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE)
+            const OperationFailureKind failure_kind = *authorization.getFailureKind();
+
+            const bool valid_failure_kind = failure_kind == OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE ||
+            failure_kind == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE;
+
+            if (!valid_failure_kind)
             {
-                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+               return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
             }
         }
+
         else
         {
                 return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;

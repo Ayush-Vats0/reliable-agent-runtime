@@ -77,8 +77,22 @@ const char* blockingReasonFor(RestrictionType type) noexcept
 
 } // namespace
 
-RestrictionRegistry::RestrictionRegistry(IClock& clock, IEventAppender& event_appender) : clock_(clock), event_appender_(event_appender)
+RestrictionRegistry::RestrictionRegistry(IClock& clock, IEventSubmissionService& event_submission_service, IEventCompletionSource& event_completion_source)
+    : clock_(clock), event_submission_service_(event_submission_service), event_completion_source_(event_completion_source)
 {
+}
+
+bool RestrictionRegistry::hasTransactionForRestriction(const RestrictionId& restriction_id) const noexcept
+{
+    for (const auto& entry : pending_event_transactions_)
+    {
+        if (entry.second.restriction_id == restriction_id)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::optional<RestrictionSnapshot> RestrictionRegistry::getRestriction(const RestrictionId& restriction_id) const
@@ -124,7 +138,7 @@ RestrictionRegistrationResult RestrictionRegistry::registerRestriction(Restricti
         return RestrictionRegistrationResult::AUTHORIZATION_ALREADY_USED;
     }
 
-    // 2. Validate authorization identity and basic consistency.
+    // 2. Read and validate authorization data.
     const RestrictionId& restriction_id = authorization.getRestrictionId();
     const RestrictionType restriction_type = authorization.getRestrictionType();
     const std::optional<TimePoint>& expires_at = authorization.getExpiresAt();
@@ -135,7 +149,7 @@ RestrictionRegistrationResult RestrictionRegistry::registerRestriction(Restricti
         return RestrictionRegistrationResult::AUTHORIZATION_MISMATCH;
     }
 
-    // 3. Reject duplicate identifiers.
+    // 3. Reject an existing restriction.
     for (const RestrictionRecord& record : records_)
     {
         if (record.restriction_id == restriction_id)
@@ -144,26 +158,38 @@ RestrictionRegistrationResult RestrictionRegistry::registerRestriction(Restricti
         }
     }
 
-    // 4. Validate restriction type and expiry policy.
+    // 4. Reject an identifier involved in another retained transaction.
+    if (hasTransactionForRestriction(restriction_id))
+    {
+        return RestrictionRegistrationResult::RESTRICTION_ALREADY_EXISTS;
+    }
+
+    // 5. Validate restriction type and expiry policy.
     if (!hasValidExpirationMetadata(restriction_type, expires_at))
     {
         return RestrictionRegistrationResult::INVALID_RESTRICTION_METADATA;
     }
 
-    // 5. Capture creation time from the injected clock.
+    // 6. Capture creation time.
     const TimePoint created_at = clock_.now();
 
-    // 6. Expiry must be strictly later than creation time.
     if (expires_at.has_value() && expires_at.value() <= created_at)
     {
         return RestrictionRegistrationResult::EXPIRATION_NOT_IN_FUTURE;
     }
 
-    // 7. Construct the candidate record and event.
+    // 7. Prepare the candidate record.
     RestrictionRecord candidate(restriction_id, restriction_type, created_at, expires_at, activation_reason);
 
-    const EventId event_id = event_appender_.generateEventId();
+    // 8. Reserve Registry record capacity before submitting an event.
+    if (records_.size() == records_.max_size())
+    {
+        throw std::length_error("RestrictionRegistry capacity exhausted");
+    }
 
+    records_.reserve(records_.size() + 1);
+
+    // 9. Construct the domain event payload.
     RestrictionRegisteredEvent registered_event
     {
         restriction_id,
@@ -174,45 +200,158 @@ RestrictionRegistrationResult RestrictionRegistry::registerRestriction(Restricti
         activation_reason
     };
 
-    RestrictionRegistryEvent event
+    EventData event_data
     {
-        event_id,
-        created_at,
-        RestrictionRegistryEventPayload{std::move(registered_event)}
+        EventDomain::RESTRICTION,
+        EventSource::RESTRICTION_REGISTRY,
+        EventPayload{std::move(registered_event)}
     };
 
-    // 8. Prepare storage before attempting event append.
-    if (records_.size() == records_.max_size())
+    // 10. Let Event Logger create the immutable PendingEvent.
+    PendingEvent pending_event = event_submission_service_.createEvent(std::move(event_data));
+
+    const std::string event_id = pending_event.getEventId().getValue();
+
+    // 11. Insert the transaction before submitting it.
+    auto insertion_result = pending_event_transactions_.try_emplace(
+        event_id,
+        std::move(pending_event),
+        restriction_id,
+        RestrictionEventTransactionKind::REGISTRATION,
+        std::optional<RestrictionRecord>{std::move(candidate)},
+        std::nullopt,
+        std::nullopt,
+        RestrictionStatus::ACTIVE,
+        std::nullopt
+    );
+
+    if (!insertion_result.second)
     {
-        throw std::length_error("RestrictionRegistry capacity exhausted");
+        // A generated Event ID already belongs to another retained transaction.
+        return RestrictionRegistrationResult::EVENT_ID_CONFLICT;
     }
 
-    records_.reserve(records_.size() + 1);
+    auto transaction_iterator = insertion_result.first;
 
-    // 9. Append the event before committing the record.
-    const EventAppendResult append_result = event_appender_.append(event);
+    // 12. Submit the canonical PendingEvent retained by the Registry.
+    EventSubmissionResult submission_result{EventSubmissionStatus::SUBMISSION_FAILED};
 
-    switch (append_result)
+    bool submission_threw = false;
+
+    try
     {
-        case EventAppendResult::REJECTED_BY_POLICY:
-            return RestrictionRegistrationResult::EVENT_APPEND_REJECTED;
+        submission_result = event_submission_service_.submit(transaction_iterator->second.event);
+    }
+    catch (...)
+    {
+        /*
+         * The submission outcome is uncertain.
+         * Do not discard the transaction or recreate the event.
+         */
+        submission_threw = true;
+    }
 
-        case EventAppendResult::INVALID_EVENT:
-            return RestrictionRegistrationResult::EVENT_INVALID;
+    // 13. A definitive submission rejection is safe to remove.
+    if (!submission_threw)
+    {
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::INVALID_EVENT:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionRegistrationResult::EVENT_INVALID;
 
-        case EventAppendResult::APPENDED:
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionRegistrationResult::EVENT_ID_CONFLICT;
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionRegistrationResult::EVENT_SUBMISSION_FAILED;
+
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+                transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::PENDING;
+
+                return RestrictionRegistrationResult::PENDING;
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+                // Completion is checked below before committing Registry state.
+                break;
+        }
+    }
+
+    // 14. Inspect the completion status.
+    EventCompletionStatus completion_status = EventCompletionStatus::OUTCOME_UNKNOWN;
+
+    try
+    {
+        completion_status = event_completion_source_.getCompletionStatus(transaction_iterator->second.event.getEventId());
+    }
+    catch (...)
+    {
+        /*
+         * A completion lookup exception cannot establish whether
+         * the event was appended.
+         */
+        transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+        return RestrictionRegistrationResult::PENDING;
+    }
+
+    // 15. Commit only after authoritative append confirmation.
+    if (completion_status == EventCompletionStatus::APPENDED)
+    {
+        if (!transaction_iterator->second.candidate_record.has_value() || transaction_iterator->second.expected_prior_status.has_value()
+           || transaction_iterator->second.expected_prior_version.has_value() || transaction_iterator->second.target_status != RestrictionStatus::ACTIVE)
+        {
+           transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::STATE_CONFLICT;
+
+           return RestrictionRegistrationResult::PENDING;
+    }
+
+    const RestrictionRecord& candidate = transaction_iterator->second.candidate_record.value();
+
+    if (!candidate.isConsistent() || candidate.restriction_id != restriction_id || candidate.status != RestrictionStatus::ACTIVE
+       || candidate.version != 1)
+    {
+       transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::STATE_CONFLICT;
+
+       return RestrictionRegistrationResult::PENDING;
+    }
+
+        records_.push_back(std::move(*transaction_iterator->second.candidate_record));
+
+        pending_event_transactions_.erase(transaction_iterator);
+
+        return RestrictionRegistrationResult::REGISTERED;
+    }
+
+    // 16. Retain every non-appended completion state.
+    switch (completion_status)
+    {
+        case EventCompletionStatus::PENDING:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::PENDING;
             break;
 
-        default:
-            return RestrictionRegistrationResult::EVENT_INVALID;
+        case EventCompletionStatus::OUTCOME_UNKNOWN:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+            break;
+
+        case EventCompletionStatus::NOT_FOUND:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::EVENT_NOT_FOUND;
+            break;
+
+        case EventCompletionStatus::TERMINAL_FAILURE:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::TERMINAL_FAILURE;
+            break;
+
+        case EventCompletionStatus::APPENDED:
+            // Handled above.
+            break;
     }
 
-    // 10. Commit the record after successful event append.
-    records_.push_back(std::move(candidate));
-
-    return RestrictionRegistrationResult::REGISTERED;
+    return RestrictionRegistrationResult::PENDING;
 }
-
 
 RestrictionReleaseResult RestrictionRegistry::releaseRestriction(RestrictionReleaseAuthorization& authorization)
 {
@@ -262,7 +401,13 @@ RestrictionReleaseResult RestrictionRegistry::releaseRestriction(RestrictionRele
         return RestrictionReleaseResult::RECORD_INCONSISTENT;
     }
 
-    // 5. Reject records that are already terminal.
+    // 5. Do not create another transaction for this restriction.
+    if (hasTransactionForRestriction(restriction_id))
+    {
+        return RestrictionReleaseResult::PENDING;
+    }
+
+    // 6. Reject records that are already terminal.
     if (record.status == RestrictionStatus::RELEASED)
     {
         return RestrictionReleaseResult::RESTRICTION_ALREADY_RELEASED;
@@ -273,37 +418,34 @@ RestrictionReleaseResult RestrictionRegistry::releaseRestriction(RestrictionRele
         return RestrictionReleaseResult::RESTRICTION_ALREADY_EXPIRED;
     }
 
-    // 6. Check authorization freshness.
+    // 7. Check authorization freshness.
     if (record.version != expected_version)
     {
         return RestrictionReleaseResult::STALE_RECORD;
     }
 
-    // 7. Validate release justification.
+    // 8. Validate release justification.
     if (!containsNonWhitespace(release_reason))
     {
         return RestrictionReleaseResult::MISSING_JUSTIFICATION;
     }
 
-    // 8. Validate transition.
+    // 9. Validate transition.
     if (!record.canTransitionTo(RestrictionStatus::RELEASED))
     {
         return RestrictionReleaseResult::INVALID_TRANSITION;
     }
 
-    // 9. Ensure the version can be incremented safely.
+    // 10. Ensure the version can be incremented safely.
     if (record.version == std::numeric_limits<std::uint64_t>::max())
     {
         return RestrictionReleaseResult::VERSION_EXHAUSTED;
     }
 
-    // 10. Prepare the release event.
     const std::uint64_t previous_version = record.version;
     const std::uint64_t new_version = previous_version + 1;
 
-    const TimePoint event_timestamp = clock_.now();
-    const EventId event_id = event_appender_.generateEventId();
-
+    // 11. Construct the release event payload.
     RestrictionReleasedEvent released_event
     {
         record.restriction_id,
@@ -315,49 +457,149 @@ RestrictionReleaseResult RestrictionRegistry::releaseRestriction(RestrictionRele
         release_reason
     };
 
-    RestrictionRegistryEvent event
+    EventData event_data
     {
-        event_id,
-        event_timestamp,
-        RestrictionRegistryEventPayload{std::move(released_event)}
+        EventDomain::RESTRICTION,
+        EventSource::RESTRICTION_REGISTRY,
+        EventPayload{std::move(released_event)}
     };
 
-    // 11. Append the event before changing the record.
-    const EventAppendResult append_result = event_appender_.append(event);
+    // 12. Let Event Logger create the immutable PendingEvent.
+    PendingEvent pending_event = event_submission_service_.createEvent(std::move(event_data));
 
-    switch (append_result)
+    const std::string event_id = pending_event.getEventId().getValue();
+
+    // 13. Insert the transaction before submitting it.
+    auto insertion_result = pending_event_transactions_.try_emplace(event_id, std::move(pending_event), restriction_id, RestrictionEventTransactionKind::RELEASE,
+        std::nullopt, RestrictionStatus::ACTIVE, previous_version, RestrictionStatus::RELEASED, std::nullopt);
+
+    if (!insertion_result.second)
     {
-        case EventAppendResult::REJECTED_BY_POLICY:
-            return RestrictionReleaseResult::EVENT_APPEND_REJECTED;
-
-        case EventAppendResult::INVALID_EVENT:
-            return RestrictionReleaseResult::EVENT_INVALID;
-
-        case EventAppendResult::APPENDED:
-            break;
-
-        default:
-            return RestrictionReleaseResult::EVENT_INVALID;
+        return RestrictionReleaseResult::EVENT_ID_CONFLICT;
     }
 
-    // 12. Commit the transition.
-    record.commitTransition(RestrictionStatus::RELEASED);
+    auto transaction_iterator = insertion_result.first;
 
-    return RestrictionReleaseResult::RELEASED;
+    // 14. Submit the canonical event retained by the Registry.
+    EventSubmissionResult submission_result
+    {
+        EventSubmissionStatus::SUBMISSION_FAILED
+    };
+
+    bool submission_threw = false;
+
+    try
+    {
+        submission_result = event_submission_service_.submit(transaction_iterator->second.event);
+    }
+    catch (...)
+    {
+        submission_threw = true;
+    }
+
+    // 15. Handle definitive submission rejection.
+    if (!submission_threw)
+    {
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::INVALID_EVENT:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionReleaseResult::EVENT_INVALID;
+
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionReleaseResult::EVENT_ID_CONFLICT;
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+                pending_event_transactions_.erase(transaction_iterator);
+                return RestrictionReleaseResult::EVENT_SUBMISSION_FAILED;
+
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+                transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::PENDING;
+
+                return RestrictionReleaseResult::PENDING;
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+                break;
+        }
+    }
+
+    // 16. Inspect completion status.
+    EventCompletionStatus completion_status = EventCompletionStatus::OUTCOME_UNKNOWN;
+
+    try
+    {
+        completion_status = event_completion_source_.getCompletionStatus(transaction_iterator->second.event.getEventId());
+    }
+    catch (...)
+    {
+        transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+        return RestrictionReleaseResult::PENDING;
+    }
+
+    // 17. Commit only after confirmed append and state validation.
+    if (completion_status == EventCompletionStatus::APPENDED)
+    {
+        const auto& transaction = transaction_iterator->second;
+
+        if (!record.isConsistent() || record.status != transaction.expected_prior_status.value() || record.version != transaction.expected_prior_version.value()
+            || !record.canTransitionTo(transaction.target_status))
+        {
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::STATE_CONFLICT;
+
+            return RestrictionReleaseResult::PENDING;
+        }
+
+        record.commitTransition(RestrictionStatus::RELEASED);
+
+        pending_event_transactions_.erase(transaction_iterator);
+
+        return RestrictionReleaseResult::RELEASED;
+    }
+
+    // 18. Retain every non-appended completion state.
+    switch (completion_status)
+    {
+        case EventCompletionStatus::PENDING:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::PENDING;
+            break;
+
+        case EventCompletionStatus::OUTCOME_UNKNOWN:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+            break;
+
+        case EventCompletionStatus::NOT_FOUND:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::EVENT_NOT_FOUND;
+            break;
+
+        case EventCompletionStatus::TERMINAL_FAILURE:
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::TERMINAL_FAILURE;
+            break;
+
+        case EventCompletionStatus::APPENDED:
+            break;
+    }
+
+    return RestrictionReleaseResult::PENDING;
 }
-
 
 RestrictionAssessmentResult RestrictionRegistry::assessRestrictions()
 {
     // Capture time exactly once for this assessment.
     const TimePoint assessment_time = clock_.now();
 
-    std::vector<RestrictionExpirationFailure> expiration_failures;
+    RestrictionAssessmentResult result{};
 
-    // Reserve enough capacity before processing any expirations.
-    expiration_failures.reserve(records_.size());
+    // Reserve result capacity before performing Logger interactions.
+    result.pending_expirations.reserve(records_.size());
+    result.expiration_issues.reserve(records_.size());
+    result.pending_expirations.reserve(records_.size());
+    result.expiration_issues.reserve(records_.size());
+    result.pending_registrations.reserve(pending_event_transactions_.size());
 
-    // Phase 1: Process due expirations independently.
+    // Phase 1: Process due expirations.
     for (RestrictionRecord& record : records_)
     {
         if (record.status != RestrictionStatus::ACTIVE || !record.expires_at.has_value() || record.expires_at.value() > assessment_time)
@@ -382,12 +624,61 @@ RestrictionAssessmentResult RestrictionRegistry::assessRestrictions()
             continue;
         }
 
+        // Check whether this restriction already has a retained transaction.
+        auto existing_transaction = pending_event_transactions_.end();
+
+        for (auto transaction_iterator = pending_event_transactions_.begin();
+             transaction_iterator != pending_event_transactions_.end();
+             ++transaction_iterator)
+        {
+            if (transaction_iterator->second.restriction_id == record.restriction_id)
+            {
+                existing_transaction = transaction_iterator;
+                break;
+            }
+        }
+
+        if (existing_transaction != pending_event_transactions_.end())
+        {
+            const auto& transaction = existing_transaction->second;
+
+            // A release transaction already owns the state transition.
+            if (transaction.kind != RestrictionEventTransactionKind::EXPIRATION)
+            {
+                continue;
+            }
+
+            const RestrictionEventTransactionIssue issue = transaction.latest_issue.value_or(RestrictionEventTransactionIssue::PENDING);
+
+            if (issue == RestrictionEventTransactionIssue::PENDING)
+            {
+                result.pending_expirations.push_back(
+                    RestrictionExpirationPending
+                    {
+                        record.restriction_id,
+                        transaction.event.getEventId()
+                    }
+                );
+            }
+            else
+            {
+                result.expiration_issues.push_back(
+                    RestrictionExpirationIssue
+                    {
+                        record.restriction_id,
+                        transaction.event.getEventId(),
+                        issue
+                    }
+                );
+            }
+
+            continue;
+        }
+
         const std::uint64_t previous_version = record.version;
         const std::uint64_t new_version = previous_version + 1;
 
-        // Prepare the expiration event.
-        const EventId event_id = event_appender_.generateEventId();
-
+        // Construct the expiration event payload.
         RestrictionExpiredEvent expired_event
         {
             record.restriction_id,
@@ -399,43 +690,239 @@ RestrictionAssessmentResult RestrictionRegistry::assessRestrictions()
             record.expires_at.value()
         };
 
-        RestrictionRegistryEvent event
+        EventData event_data
         {
-            event_id,
-            assessment_time,
-            RestrictionRegistryEventPayload{std::move(expired_event)}
+            EventDomain::RESTRICTION,
+            EventSource::RESTRICTION_REGISTRY,
+            EventPayload{std::move(expired_event)}
         };
 
-        // Append before changing the record.
-        const EventAppendResult append_result = event_appender_.append(event);
+        // Let Event Logger create the immutable PendingEvent.
+        PendingEvent pending_event = event_submission_service_.createEvent(std::move(event_data));
 
-        switch (append_result)
+        const std::string event_id = pending_event.getEventId().getValue();
+
+        // Retain the transaction before submitting.
+        auto insertion_result = pending_event_transactions_.try_emplace(
+            event_id,
+            std::move(pending_event),
+            record.restriction_id,
+            RestrictionEventTransactionKind::EXPIRATION,
+            std::nullopt,
+            RestrictionStatus::ACTIVE,
+            previous_version,
+            RestrictionStatus::EXPIRED,
+            std::nullopt
+        );
+
+        if (!insertion_result.second)
         {
-            case EventAppendResult::APPENDED:
-                record.commitTransition(RestrictionStatus::EXPIRED);
-                break;
+            result.expiration_issues.push_back(
+                RestrictionExpirationIssue
+                {
+                    record.restriction_id,
+                    insertion_result.first->second.event.getEventId(),
+                    RestrictionEventTransactionIssue::EVENT_ID_CONFLICT
+                }
+            );
 
-            case EventAppendResult::REJECTED_BY_POLICY:
-            case EventAppendResult::INVALID_EVENT:
-                expiration_failures.push_back(
-                    RestrictionExpirationFailure
+            continue;
+        }
+
+        auto transaction_iterator = insertion_result.first;
+
+        // Submit the canonical event retained by the Registry.
+        EventSubmissionResult submission_result
+        {
+            EventSubmissionStatus::SUBMISSION_FAILED
+        };
+
+        bool submission_threw = false;
+
+        try
+        {
+            submission_result = event_submission_service_.submit(transaction_iterator->second.event);
+        }
+        catch (...)
+        {
+            submission_threw = true;
+        }
+
+        // Handle definitive submission rejection.
+        if (!submission_threw)
+        {
+            std::optional<RestrictionEventTransactionIssue> submission_issue;
+
+            switch (submission_result.status)
+            {
+                case EventSubmissionStatus::INVALID_EVENT:
+                    submission_issue = RestrictionEventTransactionIssue::INVALID_EVENT;
+                    break;
+
+                case EventSubmissionStatus::EVENT_ID_CONFLICT:
+                    submission_issue = RestrictionEventTransactionIssue::EVENT_ID_CONFLICT;
+                    break;
+
+                case EventSubmissionStatus::SUBMISSION_FAILED:
+                    submission_issue = RestrictionEventTransactionIssue::SUBMISSION_FAILED;
+                    break;
+
+                case EventSubmissionStatus::QUEUED:
+                case EventSubmissionStatus::ALREADY_QUEUED:
+                    transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::PENDING;
+
+                    result.pending_expirations.push_back(
+                        RestrictionExpirationPending
+                        {
+                            record.restriction_id,
+                            transaction_iterator->second.event.getEventId()
+                        }
+                    );
+
+                    continue;
+
+                case EventSubmissionStatus::ALREADY_APPENDED:
+                    break;
+            }
+
+            if (submission_issue.has_value())
+            {
+                const EventId failed_event_id = transaction_iterator->second.event.getEventId();
+
+                pending_event_transactions_.erase(transaction_iterator);
+
+                result.expiration_issues.push_back(
+                    RestrictionExpirationIssue
                     {
                         record.restriction_id,
-                        event_id,
-                        append_result
-                    });
-                break;
+                        failed_event_id,
+                        submission_issue.value()
+                    }
+                );
 
-            default:
-                expiration_failures.push_back(
-                    RestrictionExpirationFailure
+                continue;
+            }
+        }
+
+        // Inspect completion after ALREADY_APPENDED or an uncertain submission.
+        EventCompletionStatus completion_status = EventCompletionStatus::OUTCOME_UNKNOWN;
+
+        try
+        {
+            completion_status = event_completion_source_.getCompletionStatus(transaction_iterator->second.event.getEventId());
+        }
+        catch (...)
+        {
+            transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+            result.expiration_issues.push_back(
+                RestrictionExpirationIssue
+                {
+                    record.restriction_id,
+                    transaction_iterator->second.event.getEventId(),
+                    RestrictionEventTransactionIssue::OUTCOME_UNKNOWN
+                }
+            );
+
+            continue;
+        }
+
+        // Commit only after confirmed append and state validation.
+        if (completion_status == EventCompletionStatus::APPENDED)
+        {
+            const auto& transaction = transaction_iterator->second;
+
+            if (!record.isConsistent() || record.status != transaction.expected_prior_status.value() || record.version != transaction.expected_prior_version.value()
+                || !record.canTransitionTo(transaction.target_status))
+            {
+                transaction_iterator->second.latest_issue = RestrictionEventTransactionIssue::STATE_CONFLICT;
+
+                result.expiration_issues.push_back(
+                    RestrictionExpirationIssue
                     {
                         record.restriction_id,
-                        event_id,
-                        EventAppendResult::INVALID_EVENT
-                    });
+                        transaction_iterator->second.event.getEventId(),
+                        RestrictionEventTransactionIssue::STATE_CONFLICT
+                    }
+                );
+
+                continue;
+            }
+
+            record.commitTransition(RestrictionStatus::EXPIRED);
+
+            pending_event_transactions_.erase(transaction_iterator);
+
+            continue;
+        }
+
+        RestrictionEventTransactionIssue completion_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+        switch (completion_status)
+        {
+            case EventCompletionStatus::PENDING:
+                completion_issue = RestrictionEventTransactionIssue::PENDING;
+                break;
+
+            case EventCompletionStatus::OUTCOME_UNKNOWN:
+                completion_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+                break;
+
+            case EventCompletionStatus::NOT_FOUND:
+                completion_issue = RestrictionEventTransactionIssue::EVENT_NOT_FOUND;
+                break;
+
+            case EventCompletionStatus::TERMINAL_FAILURE:
+                completion_issue = RestrictionEventTransactionIssue::TERMINAL_FAILURE;
+                break;
+
+            case EventCompletionStatus::APPENDED:
                 break;
         }
+
+        transaction_iterator->second.latest_issue = completion_issue;
+
+        if (completion_issue == RestrictionEventTransactionIssue::PENDING)
+        {
+            result.pending_expirations.push_back(
+                RestrictionExpirationPending
+                {
+                    record.restriction_id,
+                    transaction_iterator->second.event.getEventId()
+                }
+            );
+        }
+        else
+        {
+            result.expiration_issues.push_back(
+                RestrictionExpirationIssue
+                {
+                    record.restriction_id,
+                    transaction_iterator->second.event.getEventId(),
+                    completion_issue
+                }
+            );
+        }
+    }
+
+    // Report every retained registration transaction.
+    // Its candidate record is not yet part of records_ and must not
+    // be treated as a committed restriction.
+    for (const auto& entry : pending_event_transactions_)
+    {
+         const auto& transaction = entry.second;
+
+         if (transaction.kind != RestrictionEventTransactionKind::REGISTRATION)
+         {
+             continue;
+         }
+
+         result.pending_registrations.push_back(RestrictionRegistrationPending
+         {
+            transaction.restriction_id,
+            transaction.event.getEventId(),
+            transaction.latest_issue.value_or(RestrictionEventTransactionIssue::PENDING)
+        });
     }
 
     // Phase 2: Build the assessment from records still ACTIVE.
@@ -462,13 +949,13 @@ RestrictionAssessmentResult RestrictionRegistry::assessRestrictions()
                 record.restriction_type,
                 true,
                 blockingReasonFor(record.restriction_type)
-            });
+            }
+        );
 
         // Find the earliest known future reassessment boundary.
-        if (record.expires_at.has_value() &&
-            record.expires_at.value() > assessment_time)
+        if (record.expires_at.has_value() && record.expires_at.value() > assessment_time)
         {
-            if (!assessment.next_reassessment_at.has_value() || record.expires_at.value() <assessment.next_reassessment_at.value())
+            if (!assessment.next_reassessment_at.has_value() || record.expires_at.value() < assessment.next_reassessment_at.value())
             {
                 assessment.next_reassessment_at = record.expires_at.value();
             }
@@ -477,11 +964,265 @@ RestrictionAssessmentResult RestrictionRegistry::assessRestrictions()
 
     assessment.eligible = assessment.active_restrictions.empty();
 
-    return RestrictionAssessmentResult
+    result.assessment = std::move(assessment);
+
+    return result;
+}
+
+RestrictionEventTransactionResolutionResult RestrictionRegistry::resolvePendingEventTransactions()
+{
+    RestrictionEventTransactionResolutionResult result{};
+
+    const std::size_t transaction_count = pending_event_transactions_.size();
+
+    // Reserve result capacity before querying Event Logger.
+    result.committed_event_ids.reserve(transaction_count);
+    result.unresolved_transactions.reserve(transaction_count);
+
+    // Count registration transactions that may need a Registry record.
+    std::size_t pending_registration_count = 0;
+
+    for (const auto& entry : pending_event_transactions_)
     {
-        std::move(assessment),
-        std::move(expiration_failures)
-    };
+        if (entry.second.kind == RestrictionEventTransactionKind::REGISTRATION)
+        {
+            ++pending_registration_count;
+        }
+    }
+
+    // Reserve record capacity before any completion lookup.
+    if (pending_registration_count > records_.max_size() - records_.size())
+    {
+        throw std::length_error("RestrictionRegistry capacity exhausted during transaction resolution");
+    }
+
+    records_.reserve(records_.size() + pending_registration_count);
+
+    auto transaction_iterator = pending_event_transactions_.begin();
+
+    while (transaction_iterator != pending_event_transactions_.end())
+    {
+        PendingRestrictionEventTransaction& transaction = transaction_iterator->second;
+
+        const EventId event_id = transaction.event.getEventId();
+
+        // Terminal issues are retained and reported, but not queried again.
+        if (transaction.latest_issue.has_value())
+        {
+            const RestrictionEventTransactionIssue previous_issue = transaction.latest_issue.value();
+
+            if (previous_issue ==
+                    RestrictionEventTransactionIssue::TERMINAL_FAILURE
+                || previous_issue ==
+                    RestrictionEventTransactionIssue::STATE_CONFLICT
+                || previous_issue ==
+                    RestrictionEventTransactionIssue::SUBMISSION_FAILED
+                || previous_issue ==
+                    RestrictionEventTransactionIssue::INVALID_EVENT
+                || previous_issue ==
+                    RestrictionEventTransactionIssue::EVENT_ID_CONFLICT)
+            {
+                result.unresolved_transactions.push_back(
+                    RestrictionEventTransactionResolution
+                    {
+                        event_id,
+                        transaction.restriction_id,
+                        previous_issue
+                    }
+                );
+
+                ++transaction_iterator;
+                continue;
+            }
+        }
+
+        // Query the completion source. Never process or reconcile the Logger.
+        EventCompletionStatus completion_status = EventCompletionStatus::OUTCOME_UNKNOWN;
+
+        try
+        {
+            completion_status = event_completion_source_.getCompletionStatus(event_id);
+        }
+        catch (...)
+        {
+            transaction.latest_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+            result.unresolved_transactions.push_back(
+                RestrictionEventTransactionResolution
+                {
+                    event_id,
+                    transaction.restriction_id,
+                    RestrictionEventTransactionIssue::OUTCOME_UNKNOWN
+                }
+            );
+
+            ++transaction_iterator;
+            continue;
+        }
+
+        // Handle confirmed append.
+        if (completion_status == EventCompletionStatus::APPENDED)
+        {
+            bool state_transition_committed = false;
+
+            switch (transaction.kind)
+            {
+                case RestrictionEventTransactionKind::REGISTRATION:
+                {
+                    // Registration must have a candidate and no prior record.
+                    if (!transaction.candidate_record.has_value()
+                        || transaction.expected_prior_status.has_value()
+                        || transaction.expected_prior_version.has_value()
+                        || transaction.target_status != RestrictionStatus::ACTIVE)
+                    {
+                        break;
+                    }
+
+                    bool restriction_already_exists = false;
+
+                    for (const RestrictionRecord& record : records_)
+                    {
+                        if (record.restriction_id == transaction.restriction_id)
+                        {
+                            restriction_already_exists = true;
+                            break;
+                        }
+                    }
+
+                    RestrictionRecord& candidate = transaction.candidate_record.value();
+
+                    if (restriction_already_exists
+                        || !candidate.isConsistent()
+                        || candidate.restriction_id != transaction.restriction_id
+                        || candidate.status != RestrictionStatus::ACTIVE
+                        || candidate.version != 1)
+                    {
+                        break;
+                    }
+
+                    records_.push_back(std::move(candidate));
+
+                    state_transition_committed = true;
+                    break;
+                }
+
+                case RestrictionEventTransactionKind::RELEASE:
+                case RestrictionEventTransactionKind::EXPIRATION:
+                {
+                    // These transaction types must not carry a candidate.
+                    if (transaction.candidate_record.has_value()
+                        || !transaction.expected_prior_status.has_value()
+                        || !transaction.expected_prior_version.has_value()
+                        || transaction.expected_prior_status.value() != RestrictionStatus::ACTIVE)
+                    {
+                        break;
+                    }
+
+                    const RestrictionStatus expected_target =
+                        transaction.kind == RestrictionEventTransactionKind::RELEASE ? RestrictionStatus::RELEASED : RestrictionStatus::EXPIRED;
+
+                    if (transaction.target_status != expected_target)
+                    {
+                        break;
+                    }
+
+                    RestrictionRecord* matching_record = nullptr;
+
+                    for (RestrictionRecord& record : records_)
+                    {
+                        if (record.restriction_id == transaction.restriction_id)
+                        {
+                            matching_record = &record;
+                            break;
+                        }
+                    }
+
+                    if (matching_record == nullptr)
+                    {
+                        break;
+                    }
+
+                    if (!matching_record->isConsistent()
+                        || matching_record->status != transaction.expected_prior_status.value()
+                        || matching_record->version != transaction.expected_prior_version.value()
+                        || !matching_record->canTransitionTo(transaction.target_status))
+                    {
+                        break;
+                    }
+
+                    matching_record->commitTransition(transaction.target_status);
+
+                    state_transition_committed = true;
+                    break;
+                }
+            }
+
+            if (state_transition_committed)
+            {
+                result.committed_event_ids.push_back(event_id);
+
+                transaction_iterator = pending_event_transactions_.erase(transaction_iterator);
+
+                continue;
+            }
+
+            // The Logger appended the event, but Registry state cannot
+            // safely be changed. Retain this as a terminal coordination issue.
+            transaction.latest_issue = RestrictionEventTransactionIssue::STATE_CONFLICT;
+
+            result.unresolved_transactions.push_back(
+                RestrictionEventTransactionResolution
+                {
+                    event_id,
+                    transaction.restriction_id,
+                    RestrictionEventTransactionIssue::STATE_CONFLICT
+                }
+            );
+
+            ++transaction_iterator;
+            continue;
+        }
+
+        // Map all non-appended completion states.
+        RestrictionEventTransactionIssue current_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+
+        switch (completion_status)
+        {
+            case EventCompletionStatus::PENDING:
+                current_issue = RestrictionEventTransactionIssue::PENDING;
+                break;
+
+            case EventCompletionStatus::OUTCOME_UNKNOWN:
+                current_issue = RestrictionEventTransactionIssue::OUTCOME_UNKNOWN;
+                break;
+
+            case EventCompletionStatus::NOT_FOUND:
+                current_issue = RestrictionEventTransactionIssue::EVENT_NOT_FOUND;
+                break;
+
+            case EventCompletionStatus::TERMINAL_FAILURE:
+                current_issue = RestrictionEventTransactionIssue::TERMINAL_FAILURE;
+                break;
+
+            case EventCompletionStatus::APPENDED:
+                // Already handled above.
+                break;
+        }
+
+        transaction.latest_issue = current_issue;
+
+        result.unresolved_transactions.push_back(RestrictionEventTransactionResolution
+            {
+                event_id,
+                transaction.restriction_id,
+                current_issue
+            }
+        );
+
+        ++transaction_iterator;
+    }
+
+    return result;
 }
 
 } // namespace runtime

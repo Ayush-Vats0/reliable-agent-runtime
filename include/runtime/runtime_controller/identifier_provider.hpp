@@ -3,6 +3,7 @@
 
 #include "runtime/operation/operation_id.hpp"
 #include "runtime/operation/attempt_id.hpp"
+#include "runtime/restriction_registry/restriction_id.hpp"
 
 namespace runtime
 {
@@ -23,6 +24,9 @@ public:
 
     [[nodiscard]]
     virtual AttemptId nextAttemptId() = 0;
+
+    [[nodiscard]]
+    virtual RestrictionId nextRestrictionId() = 0;
 
 protected:
     IdentifierProvider() = default;

@@ -9,7 +9,8 @@ enum class RestrictionType
     UNRESOLVED_OPERATION,
     EXECUTOR_HEALTH,
     COOLDOWN,
-    OTHER_POLICY
+    OTHER_POLICY,
+    RUNTIME_COORDINATION
 };
 
 }

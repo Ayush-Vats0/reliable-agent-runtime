@@ -23,6 +23,7 @@
 #include "runtime/execution/execution_result.hpp"
 #include "runtime/execution/execution_outcome.hpp"
 #include "runtime/operation/verification_status_update_authorization.hpp"
+#include "runtime/operation_registry/operation_registry.hpp"
 #include <string>
 #include <optional>
 #include <utility>
@@ -53,9 +54,78 @@ RuntimeController::RuntimeController(std::shared_ptr<const environment::Environm
     }
 }
 
+
+
+RestrictionRegistrationResult RuntimeController::activateRuntimeCoordinationHold(const std::string& reason)
+{
+    // The local safety latch is activated first.
+    // It remains active regardless of Logger or Registry outcomes.
+    runtime_coordination_hold_active_ = true;
+
+    bool new_restriction_id = false;
+
+    // Generate the identifier only once.
+    // Retain it even if registration becomes pending or throws.
+    if (!runtime_coordination_restriction_id_.has_value())
+    {
+        runtime_coordination_restriction_id_.emplace(identifier_provider_.nextRestrictionId());
+
+        new_restriction_id = true;
+    }
+
+    // If this is a retry, first resolve the existing Registry
+    // transaction instead of submitting another registration.
+    if (!new_restriction_id)
+    {
+        const RestrictionEventTransactionResolutionResult resolution = restriction_registry_.resolvePendingEventTransactions();
+
+        for (const auto& unresolved : resolution.unresolved_transactions)
+        {
+            if (unresolved.restriction_id == runtime_coordination_restriction_id_.value())
+            {
+                // The original transaction remains unresolved.
+                // Do not create another transaction for this ID.
+                return RestrictionRegistrationResult::PENDING;
+            }
+        }
+
+        // A successful resolution may have committed the record.
+        const std::optional<RestrictionSnapshot> existing = restriction_registry_.getRestriction(runtime_coordination_restriction_id_.value());
+
+        if (existing.has_value())
+        {
+            // Only our expected active, non-expiring restriction
+            // satisfies this coordination hold.
+            if (existing->restriction_type != RestrictionType::RUNTIME_COORDINATION || 
+                existing->status != RestrictionStatus::ACTIVE || existing->expires_at.has_value())
+            {
+                return RestrictionRegistrationResult::AUTHORIZATION_MISMATCH;
+            }
+
+            return RestrictionRegistrationResult::REGISTERED;
+        }
+    }
+
+    // No committed record or unresolved transaction exists for
+    // this ID. A new authorization may safely be created.
+    RestrictionActivationAuthorization authorization(runtime_coordination_restriction_id_.value(), RestrictionType::RUNTIME_COORDINATION, std::nullopt, reason);
+
+    return restriction_registry_.registerRestriction(authorization);
+}
+
+
 ActionProcessingResult RuntimeController::processAction(const ActionIntent& intent)
 {
     ActionProcessingResult result{};
+
+    if (runtime_coordination_hold_active_)
+    {
+        result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+        result.reason_codes.push_back("RUNTIME_COORDINATION_HOLD_ACTIVE");
+
+        return result;
+    }
 
     // Stage 1: Common ActionIntent envelope checks.
     if (!intent.actionPayload())
@@ -1939,6 +2009,11 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 {
     AdvancePendingOperationsResult result{};
 
+    if (runtime_coordination_hold_active_)
+    {
+        return result;
+    }
+
     const std::size_t pending_count = pending_barrier_order_.size();
 
     result.submission_results.reserve(pending_count);
@@ -1948,6 +2023,59 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
     result.execution_results.reserve(pending_count);
 
     result.verification_results.reserve(pending_count);
+
+    auto recordCoordinationFailure = [&](const OperationId& operation_id,
+            const AttemptId& attempt_id,
+            CoordinationFailureStage stage,
+            LifecycleState expected_lifecycle_state,
+            std::optional<ExecutionStatus> retained_execution_status,
+            std::string detail,
+            std::optional<verification::VerificationOutcome> retained_verification_outcome = std::nullopt)
+    {
+        result.coordination_failure.emplace(CoordinationFailure{
+                operation_id,
+                attempt_id,
+                stage,
+                expected_lifecycle_state,
+                retained_execution_status,
+                retained_verification_outcome,
+                std::move(detail)
+            });
+
+        try
+        {
+            const RestrictionRegistrationResult hold_result = activateRuntimeCoordinationHold("Runtime coordination failure while advancing Operation " +
+                    operation_id.getValue());
+
+            switch (hold_result)
+            {
+                case RestrictionRegistrationResult::REGISTERED:
+                    result.coordination_failure->detail += " Runtime coordination restriction is registered.";
+                    break;
+
+                case RestrictionRegistrationResult::PENDING:
+                    result.coordination_failure->detail += " Runtime coordination restriction registration is pending; "
+                        "the local safety hold remains active.";
+                    break;
+
+                default:
+                    result.coordination_failure->detail += " Runtime coordination restriction registration was not confirmed "
+                        "by the Registry; the local safety hold remains active.";
+                    break;
+            }
+        }
+        catch (const std::exception& exception)
+        {
+            result.coordination_failure->detail += " Runtime coordination restriction activation threw: ";
+            result.coordination_failure->detail += exception.what();
+            result.coordination_failure->detail += ". The local safety hold remains active.";
+        }
+        catch (...)
+        {
+            result.coordination_failure->detail += " Runtime coordination restriction activation threw an unknown exception. "
+                "The local safety hold remains active.";
+        }
+    };
 
     // Step 1: Validate the consistency of the ordered barrier index.
 
@@ -2433,7 +2561,15 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (attempt_update_result != AttemptUpdateResult::UPDATED)
         {
-            throw std::logic_error("Runtime could not transition the initial attempt to PENDING.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::INITIAL_DISPATCH_ATTEMPT_STATUS_UPDATE,
+                LifecycleState::READY,
+                std::nullopt,
+                "Runtime could not update the initial execution attempt from NOT_STARTED to PENDING.");
+
+            return result;
         }
 
         // Step 6.7: Authorize READY -> EXECUTING.
@@ -2442,24 +2578,47 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (lifecycle_result != LifecycleTransitionResult::TRANSITIONED)
         {
-            // The attempt transition has already succeeded.
-            // Do not invent a rollback transition.
-            // This is an internal coordination failure.
-            throw std::logic_error("Operation lifecycle transition to EXECUTING failed after its attempt became PENDING.");
+            // The Attempt update succeeded.
+            // Preserve that mutation and do not invent a rollback.
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::INITIAL_DISPATCH_LIFECYCLE_TRANSITION,
+                LifecycleState::READY,
+                ExecutionStatus::PENDING,
+                "Operation lifecycle transition from READY to EXECUTING failed after its execution attempt became PENDING.");
+
+            return result;
         }
 
         // Confirm both resulting states before handing off execution.
 
         if (operation->getLifecycleState() != LifecycleState::EXECUTING)
         {
-            throw std::logic_error("Operation did not retain the EXECUTING lifecycle state.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::INITIAL_DISPATCH_POSTCONDITION_VALIDATION,
+                LifecycleState::EXECUTING,
+                ExecutionStatus::PENDING,
+                "Initial dispatch postcondition failed: Operation did not retain the EXECUTING lifecycle state.");
+
+            return result;
         }
 
         const auto updated_attempt = operation->findAttempt(attempt_id);
 
         if (!updated_attempt.has_value() || updated_attempt->status != ExecutionStatus::PENDING)
         {
-            throw std::logic_error("Execution attempt did not retain the PENDING status.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::INITIAL_DISPATCH_POSTCONDITION_VALIDATION,
+                LifecycleState::EXECUTING,
+                std::nullopt,
+                "Initial dispatch postcondition failed: execution attempt was missing or did not retain PENDING status.");
+
+            return result;
         }
 
         // Step 6.8: Remove the barrier before invoking ActionExecutor.
@@ -2507,6 +2666,29 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
             throw std::logic_error("Execution attempt changed unexpectedly while execution was in progress.");
         }
 
+        // Validate that the executor returned a recognized outcome
+        // before retaining the result.
+
+        switch (execution_result.outcome())
+        {
+            case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
+            case execution::ExecutionOutcome::CONFIRMED_FAILURE:
+            case execution::ExecutionOutcome::UNKNOWN:
+            case execution::ExecutionOutcome::PENDING:
+                break;
+
+            default:
+                throw std::logic_error("ActionExecutor returned an invalid execution outcome.");
+        }
+
+        // Preserve the execution result and its evidence before
+        // attempting any further Operation state mutations.
+        //
+        // Capacity was reserved for pending_count earlier.
+
+        result.execution_results.push_back(std::move(execution_result));
+
+        const execution::ExecutionResult& retained_execution_result = result.execution_results.back();
 
         // Step 6.11: Map the execution outcome to the
         // corresponding attempt and lifecycle transitions.
@@ -2514,7 +2696,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         ExecutionStatus requested_attempt_status{ExecutionStatus::PENDING};
         LifecycleState requested_lifecycle_state{LifecycleState::EXECUTING};
 
-        switch (execution_result.outcome())
+        switch (retained_execution_result.outcome())
         {
                case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
                {
@@ -2540,32 +2722,63 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                case execution::ExecutionOutcome::PENDING:
                {
                   // No authoritative execution outcome is available.
-                  // Preserve the attempt as PENDING.
+                  // Preserve the Attempt as PENDING.
                   // Move the Operation to RECONCILING.
                   // Actual reconciliation is deferred.
 
-                  LifecycleAuthorization pending_lifecycle_authorization{operation_id, LifecycleState::EXECUTING, LifecycleState::RECONCILING};
+                  LifecycleAuthorization pending_lifecycle_authorization{
+                      operation_id,
+                      LifecycleState::EXECUTING,
+                      LifecycleState::RECONCILING
+                  };
 
                   const LifecycleTransitionResult pending_lifecycle_update = operation->tryTransitionLifecycleState(pending_lifecycle_authorization);
 
                   if (pending_lifecycle_update != LifecycleTransitionResult::TRANSITIONED)
                   {
-                     throw std::logic_error("Operation lifecycle transition to RECONCILING failed after a PENDING execution result.");
+                     recordCoordinationFailure(
+                         operation_id,
+                         attempt_id,
+                         CoordinationFailureStage::EXECUTION_RESULT_LIFECYCLE_TRANSITION,
+                         LifecycleState::EXECUTING,
+                         ExecutionStatus::PENDING,
+                         "Operation lifecycle transition from EXECUTING to RECONCILING failed after a PENDING execution result was retained.");
+
+                     return result;
                   }
 
                   if (operation->getLifecycleState() != LifecycleState::RECONCILING)
                   {
-                     throw std::logic_error("Operation did not retain the RECONCILING lifecycle state after a PENDING execution result.");
+                     recordCoordinationFailure(
+                         operation_id,
+                         attempt_id,
+                         CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                         LifecycleState::RECONCILING,
+                         ExecutionStatus::PENDING,
+                         "PENDING execution postcondition failed: Operation did not retain the RECONCILING lifecycle state.");
+
+                     return result;
                   }
 
                   const auto pending_attempt = operation->findAttempt(attempt_id);
 
-                  if (!pending_attempt.has_value() || pending_attempt->status != ExecutionStatus::PENDING)
+                  if (!pending_attempt.has_value() ||
+                      pending_attempt->operation_id != operation_id ||
+                      pending_attempt->attempt_id != attempt_id ||
+                      pending_attempt->attempt_number != attempt_number ||
+                      pending_attempt->status != ExecutionStatus::PENDING)
                   {
-                      throw std::logic_error("Execution attempt did not retain PENDING status after a PENDING execution result.");
+                     recordCoordinationFailure(
+                         operation_id,
+                         attempt_id,
+                         CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                         LifecycleState::RECONCILING,
+                         std::nullopt,
+                         "PENDING execution postcondition failed: Attempt was missing, had inconsistent identity, or did not retain PENDING status.");
+
+                     return result;
                   }
 
-                  result.execution_results.push_back(std::move(execution_result));
                   continue;
                }
 
@@ -2590,7 +2803,15 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (result_attempt_update != AttemptUpdateResult::UPDATED)
         {
-            throw std::logic_error("Runtime could not update the execution attempt from PENDING.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::EXECUTION_RESULT_ATTEMPT_STATUS_UPDATE,
+                LifecycleState::EXECUTING,
+                std::nullopt,
+                "Runtime could not update the execution attempt from PENDING to the status requested by the confirmed execution outcome.");
+
+            return result;
         }
 
         // Step 6.14: Update the Operation lifecycle second.
@@ -2599,18 +2820,30 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (result_lifecycle_update != LifecycleTransitionResult::TRANSITIONED)
         {
-            // The attempt update has already succeeded.
-            // Do not invent a rollback transition.
-            // This is an internal coordination failure.
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::EXECUTION_RESULT_LIFECYCLE_TRANSITION,
+                LifecycleState::EXECUTING,
+                requested_attempt_status,
+                "Operation lifecycle transition from EXECUTING failed after the execution attempt status was successfully updated.");
 
-            throw std::logic_error("Operation lifecycle transition failed after its execution attempt was updated.");
+            return result;
         }
 
         // Step 6.15: Verify both resulting states.
 
         if (operation->getLifecycleState() != requested_lifecycle_state)
         {
-            throw std::logic_error("Operation did not retain the requested post-execution lifecycle state.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                requested_lifecycle_state,
+                requested_attempt_status,
+                "Execution-result postcondition failed: Operation did not retain the lifecycle state requested for the execution outcome.");
+
+            return result;
         }
 
         const auto verified_attempt = operation->findAttempt(attempt_id);
@@ -2618,7 +2851,15 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         if (!verified_attempt.has_value() || verified_attempt->operation_id != operation_id || verified_attempt->attempt_id != attempt_id ||
             verified_attempt->attempt_number != attempt_number || verified_attempt->status != requested_attempt_status)
         {
-            throw std::logic_error("Execution attempt did not retain the requested post-execution status.");
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                requested_lifecycle_state,
+                std::nullopt,
+                "Execution-result postcondition failed: Attempt was missing, had inconsistent identity, or did not retain the requested execution status.");
+
+            return result;
         }
 
         // Step 6.16: Verify confirmed execution success.
@@ -2626,39 +2867,55 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         // Execution success is not equivalent to expected-outcome
         // success. The EnvironmentVerifier evaluates the evidence.
 
-        if (execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_SUCCESS)
+        if (retained_execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_SUCCESS)
         {
            if (operation->getLifecycleState() != LifecycleState::VERIFYING)
            {
-              throw std::logic_error("Confirmed execution success requires the Operation to be in VERIFYING.");
+              recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+              LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+              "Verification precondition failed: Operation was not in VERIFYING before verification processing."
+           );
+
+              return result;
            }
 
            const auto& expected_outcome = operation->getValidatedExpectedOutcome();
 
            if (!expected_outcome)
            {
-              throw std::logic_error("Operation is missing its validated expected outcome during verification.");
+              recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_RESULT_POSTCONDITION_VALIDATION,
+              LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+              "Verification precondition failed: Operation has no validated expected outcome."
+           );
+
+               return result;
            }
 
-           const auto verification_result = [&]() -> verification::VerificationResult
+           auto verification_result = [&]() -> verification::VerificationResult
            {
              try
              {
-                 return environment_integration_->verifier().verify(execution_result.operationId(), execution_result.attemptId(), *expected_outcome,
-                 execution_result.evidence());
+                 return environment_integration_->verifier().verify(retained_execution_result.operationId(), retained_execution_result.attemptId(), *expected_outcome,
+                 retained_execution_result.evidence());
              }
              catch (...)
              {
                  // Preserve confirmed execution status.
                  // Record verifier exception as a verification ERROR.
-                 return verification::VerificationResult{execution_result.operationId(), execution_result.attemptId(), verification::VerificationOutcome::ERROR};
+                 return verification::VerificationResult{retained_execution_result.operationId(), retained_execution_result.attemptId(),
+                        verification::VerificationOutcome::ERROR};
              }
             }();
 
           // Validate the verifier's returned identity.
-          if (verification_result.operationId() != execution_result.operationId() || verification_result.attemptId() != execution_result.attemptId())
+          if (verification_result.operationId() != retained_execution_result.operationId() || verification_result.attemptId() != retained_execution_result.attemptId())
           {
-              throw std::logic_error("EnvironmentVerifier returned a VerificationResult for a different operation or attempt.");
+              recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+              LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+              "Verifier identity validation failed: returned VerificationResult belongs to a different Operation or Attempt."
+          );
+
+              return result;
           }
 
           // Determine the lifecycle disposition.
@@ -2702,16 +2959,30 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
               case verification::VerificationOutcome::NOT_APPLICABLE:
               {
-                  throw std::logic_error("EnvironmentVerifier returned NOT_APPLICABLE for a confirmed successful execution.");
+                   recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                   LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                   "Verifier contract violation: NOT_APPLICABLE was returned for a confirmed successful execution.");
+
+                  return result;
               }
 
               default:
               {
-                  throw std::logic_error("EnvironmentVerifier returned an invalid verification outcome.");
+                   recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                   LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                   "Verifier contract violation: an invalid verification outcome was returned.");
+
+                  return result;
               }
           }
 
-           // Retain the latest verification outcome in the owning attempt.
+          // Preserve the verification result before attempting
+          // any further Operation state mutations.
+
+          result.verification_results.push_back(std::move(verification_result));
+
+          const verification::VerificationResult& retained_verification_result = result.verification_results.back();
+          // Retain the latest verification outcome in the owning attempt.
           //
           // RuntimeController issues the authorization.
           // Operation validates and consumes it.
@@ -2721,31 +2992,46 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
           if (!verification_attempt.has_value())
           {
-              throw std::logic_error("Operation could not locate its attempt during verification-result retention.");
+             recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE, LifecycleState::VERIFYING,
+             ExecutionStatus::SUCCEEDED, "Operation could not locate its attempt during verification-result retention.");
+
+             return result;
           }
 
-          if (verification_attempt->operation_id != operation_id || verification_attempt->attempt_id != attempt_id)
-          {
-              throw std::logic_error("Operation returned an inconsistent attempt snapshot during verification-result retention.");
-          }
+         if (verification_attempt->operation_id != operation_id || verification_attempt->attempt_id != attempt_id)
+         {
+            recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE, LifecycleState::VERIFYING,
+            ExecutionStatus::SUCCEEDED, "Operation returned an inconsistent attempt snapshot during verification-result retention.");
+
+            return result;
+         }
 
           VerificationStatusUpdateAuthorization verification_authorization{operation_id, attempt_id, verification_attempt->verification_outcome,
-              verification_result.outcome()};
+             retained_verification_result.outcome()};
 
           const VerificationOutcomeUpdateResult verification_update = operation->tryUpdateVerificationOutcome(verification_authorization);
 
           if (verification_update != VerificationOutcomeUpdateResult::UPDATED)
           {
-              throw std::logic_error("Runtime could not retain the latest verification outcome in the execution attempt.");
+              recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE, LifecycleState::VERIFYING,
+                     ExecutionStatus::SUCCEEDED, "Runtime could not retain the verifier's outcome in the execution attempt.");
+
+              return result;
           }
 
           // Verify the retained value through a detached snapshot.
 
           const auto updated_verification_attempt = operation->findAttempt(attempt_id);
 
-          if (!updated_verification_attempt.has_value() || updated_verification_attempt->verification_outcome != verification_result.outcome())
+          if (!updated_verification_attempt.has_value() || updated_verification_attempt->operation_id != operation_id ||
+              updated_verification_attempt->attempt_id != attempt_id ||
+              updated_verification_attempt->verification_outcome != retained_verification_result.outcome())
           {
-              throw std::logic_error("Execution attempt did not retain the requested verification outcome.");
+                  recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                        LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+             "Verification postcondition failed: Attempt was missing, had inconsistent identity, or did not retain the requested verification outcome.");
+
+              return result;
           }
 
            if (requires_lifecycle_transition)
@@ -2754,26 +3040,31 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                // tryTransitionLifecycleState(), and postcondition check.
 
                // RuntimeController remains the sole lifecycle authorization authority.
-               LifecycleAuthorization verification_lifecycle_authorization{execution_result.operationId(), LifecycleState::VERIFYING, requested_verification_state};
+               LifecycleAuthorization verification_lifecycle_authorization{retained_execution_result.operationId(), LifecycleState::VERIFYING,
+                     requested_verification_state};
 
                const LifecycleTransitionResult verification_transition = operation->tryTransitionLifecycleState(verification_lifecycle_authorization);
 
                if (verification_transition != LifecycleTransitionResult::TRANSITIONED)
                {
-                  throw std::logic_error("Operation lifecycle transition failed during verification-result processing.");
+                  recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                  LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED, "Operation lifecycle transition failed during verification-result processing.",
+                  verification::VerificationOutcome::MATCH);
+
+                  return result;
                }
 
                if (operation->getLifecycleState() != requested_verification_state)
                {
-                  throw std::logic_error("Operation did not retain the requested verification lifecycle state.");
-               }
+                  recordCoordinationFailure(operation_id, attempt_id, CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                  LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED, "Operation did not retain the requested COMPLETED lifecycle state after MATCH verification.",
+                  verification::VerificationOutcome::MATCH);
+
+                  return result;
+                }
             }
 
-          result.verification_results.push_back(std::move(verification_result));
       }
-
-     // Step 6.17: Retain the original execution result and its evidence.
-     result.execution_results.push_back(std::move(execution_result));
 
     }
 

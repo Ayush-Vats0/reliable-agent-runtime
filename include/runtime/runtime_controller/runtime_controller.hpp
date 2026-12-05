@@ -14,6 +14,8 @@
 #include "runtime/event_logger/event_logger_runtime_service.hpp"
 #include "runtime/runtime_controller/pending_pre_execution_barrier.hpp"
 #include "runtime/runtime_controller/advance_pending_operations_result.hpp"
+#include "runtime/restriction_registry/restriction_id.hpp"
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <deque>
@@ -58,6 +60,11 @@ private:
     execution::ActionExecutor& action_executor_;
     IClock& clock_;
     IdentifierProvider& identifier_provider_;
+    bool runtime_coordination_hold_active_{false};
+    std::optional<RestrictionId> runtime_coordination_restriction_id_{};
+
+    [[nodiscard]]
+    RestrictionRegistrationResult activateRuntimeCoordinationHold(const std::string& reason);
 };
 
 } // namespace runtime

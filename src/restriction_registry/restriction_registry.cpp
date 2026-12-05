@@ -31,6 +31,7 @@ bool isValidRestrictionType(RestrictionType type) noexcept
         case RestrictionType::EXECUTOR_HEALTH:
         case RestrictionType::COOLDOWN:
         case RestrictionType::OTHER_POLICY:
+        case RestrictionType::RUNTIME_COORDINATION:
             return true;
     }
 
@@ -43,6 +44,7 @@ bool hasValidExpirationMetadata(RestrictionType type, const std::optional<TimePo
     {
         case RestrictionType::UNRESOLVED_OPERATION:
         case RestrictionType::EXECUTOR_HEALTH:
+        case RestrictionType::RUNTIME_COORDINATION:
             return !expires_at.has_value();
 
         case RestrictionType::COOLDOWN:
@@ -70,6 +72,9 @@ const char* blockingReasonFor(RestrictionType type) noexcept
 
         case RestrictionType::OTHER_POLICY:
             return "Other policy restriction";
+
+        case RestrictionType::RUNTIME_COORDINATION:
+            return "Runtime coordination restriction";
     }
 
     return "Unknown restriction";

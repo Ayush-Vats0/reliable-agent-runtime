@@ -6,6 +6,10 @@
 #include "runtime/event_logger/event_results.hpp"
 #include "runtime/execution/execution_result.hpp"
 #include "runtime/restriction_registry/restriction_event_transaction_resolution_result.hpp"
+#include "runtime/operation/attempt_id.hpp"
+#include "runtime/operation/lifecycle_state.hpp"
+#include "runtime/operation/execution_status.hpp"
+#include <string>
 #include <optional>
 #include <vector>
 
@@ -24,6 +28,33 @@ struct PreExecutionBarrierSnapshot final
     PreExecutionBarrierState state;
 };
 
+
+enum class CoordinationFailureStage
+{
+    INITIAL_DISPATCH_ATTEMPT_STATUS_UPDATE,
+    INITIAL_DISPATCH_LIFECYCLE_TRANSITION,
+    INITIAL_DISPATCH_POSTCONDITION_VALIDATION,
+
+    EXECUTION_RESULT_ATTEMPT_STATUS_UPDATE,
+    EXECUTION_RESULT_LIFECYCLE_TRANSITION,
+    EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+
+    VERIFICATION_OUTCOME_UPDATE,
+    VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+    VERIFICATION_RESULT_LIFECYCLE_TRANSITION
+};
+
+struct CoordinationFailure final
+{
+    OperationId operation_id;
+    std::optional<AttemptId> attempt_id;
+    CoordinationFailureStage stage;
+    LifecycleState expected_lifecycle_state;
+    std::optional<ExecutionStatus> retained_execution_status;
+    std::optional<verification::VerificationOutcome> retained_verification_outcome;
+    std::string detail;
+};
+
 struct AdvancePendingOperationsResult final
 {
     std::vector<PreExecutionEventSubmissionResult> submission_results{};
@@ -39,6 +70,8 @@ struct AdvancePendingOperationsResult final
     std::vector<execution::ExecutionResult> execution_results{};
 
     std::vector<verification::VerificationResult> verification_results{};
+
+    std::optional<CoordinationFailure> coordination_failure{};
 };
 
 } // namespace runtime

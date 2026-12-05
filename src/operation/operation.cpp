@@ -48,7 +48,7 @@ bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, Lif
     switch (current_state)
     {
         case LifecycleState::IDLE:
-            return requested_state == LifecycleState::VALIDATING;
+            return requested_state == LifecycleState::VALIDATING || requested_state == LifecycleState::FAILED;
 
         case LifecycleState::VALIDATING:
             return requested_state == LifecycleState::READY || requested_state == LifecycleState::FAILED;
@@ -115,45 +115,50 @@ bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, Lif
     {
         if (!authorization.getFailureKind().has_value() || !authorization.getFailureDetail().has_value() || authorization.getFailureDetail()->empty())
         {
-              return LifecycleTransitionResult::FAILURE_CONTEXT_REQUIRED;
+            return LifecycleTransitionResult::FAILURE_CONTEXT_REQUIRED;
         }
 
-        // VALIDATING -> FAILED is reserved for final
-        // Runtime consistency validation failure.
-        if (lifecycle_state == LifecycleState::VALIDATING)
+        const OperationFailureKind failure_kind = *authorization.getFailureKind();
+
+        if (lifecycle_state == LifecycleState::IDLE)
         {
-            if (*authorization.getFailureKind() != OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE)
-            {
-                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
-            }
+           if (failure_kind != OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE)
+           {
+               return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+           }
         }
-        // READY -> FAILED is reserved for failures occurring
-        // before execution authorization and environment handoff.
+        else if (lifecycle_state == LifecycleState::VALIDATING)
+        {
+               const bool valid_failure_kind = failure_kind == OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE ||
+               failure_kind == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE;
+
+               if (!valid_failure_kind)
+               {
+                  return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+               }
+        }
         else if (lifecycle_state == LifecycleState::READY)
         {
-            const OperationFailureKind failure_kind = *authorization.getFailureKind();
+               const bool valid_failure_kind = failure_kind == OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE ||
+               failure_kind == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE;
 
-            const bool valid_failure_kind = failure_kind == OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE ||
-            failure_kind == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE;
-
-            if (!valid_failure_kind)
-            {
-               return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
-            }
+               if (!valid_failure_kind)
+               {
+                  return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+               }
         }
-
         else
         {
-                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+               return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
         }
-    }
-    else
-    {
+     }
+     else
+     {
         if (authorization.getFailureKind().has_value() || authorization.getFailureDetail().has_value())
         {
-                return LifecycleTransitionResult::FAILURE_CONTEXT_NOT_ALLOWED;
+               return LifecycleTransitionResult::FAILURE_CONTEXT_NOT_ALLOWED;
         }
-    }
+     }
 
     // Step 6: Store failure context only after all
     // authorization and transition checks have passed.

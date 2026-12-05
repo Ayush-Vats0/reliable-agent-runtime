@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <variant>
 #include <algorithm>
+#include <cstdint>
 
 namespace runtime
 {
@@ -608,55 +609,216 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
-            // Final consistency validation may terminally fail
-            // an Operation only while it is VALIDATING.
-            auto failFinalConsistencyValidation = [&](const char* reason_code) -> ActionProcessingResult
+            auto failRegisteredOperationCoordination = [&](LifecycleState expected_state, std::size_t expected_attempt_count, const char* reason_code) -> bool
             {
-                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                result.reason_codes.push_back(reason_code);
-
-                try
-                {
-
-                    if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+                 try
+                 {
+                    // Confirm the registered Operation identity.
+                    if (registered_operation->getOperationId() != *operation_id)
                     {
-                        result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_NOT_APPLICABLE");
-
-                        return result;
+                       return false;
                     }
 
-                    LifecycleAuthorization failure_authorization
+                    // Confirm the exact lifecycle state.
+                    if (registered_operation->getLifecycleState() != expected_state)
                     {
-                        *operation_id,
-                        LifecycleState::VALIDATING,
-                        LifecycleState::FAILED,
-                        OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE,
-                        std::string(reason_code)
-                    };
+                       return false;
+                    }
+
+                    // Confirm the exact attempt history.
+                    if (registered_operation->getAttemptCount() != expected_attempt_count)
+                    {
+                       return false;
+                    }
+
+                    LifecycleAuthorization failure_authorization{*operation_id, expected_state, LifecycleState::FAILED,
+                       OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE, std::string(reason_code)};
 
                     const LifecycleTransitionResult failure_result = registered_operation->tryTransitionLifecycleState(failure_authorization);
 
-                    const auto& stored_failure_kind = registered_operation->getFailureKind();
-
-                    const auto& stored_failure_detail = registered_operation->getFailureDetail();
-
-                    if (failure_result == LifecycleTransitionResult::TRANSITIONED && registered_operation->getLifecycleState() ==  LifecycleState::FAILED &&
-                        stored_failure_kind.has_value() && *stored_failure_kind == OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE &&
-                        stored_failure_detail.has_value() && *stored_failure_detail == reason_code)
+                    if (failure_result != LifecycleTransitionResult::TRANSITIONED)
                     {
-                        return result;
+                        return false;
                     }
 
-                    result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_FAILED");
-                }
-                catch (...)
+                    // Verify the resulting terminal state and stored failure context.
+                    return registered_operation->getLifecycleState() == LifecycleState::FAILED &&
+                        registered_operation->getFailureKind().has_value() &&
+                        *registered_operation->getFailureKind() == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE &&
+                        registered_operation->getFailureDetail().has_value() &&
+                        *registered_operation->getFailureDetail() == reason_code;
+                  }
+                  catch (...)
+                  {
+                    return false;
+                  }
+             };
+
+             // The first attempt ID is retained for final consistency checks.
+             std::optional<AttemptId> generated_attempt_id{};
+
+            // Final consistency validation may terminally fail an Operation
+            // only when its exact initial state and attempt history are confirmed.
+            auto failFinalConsistencyValidation = [&](const char* reason_code) -> ActionProcessingResult
+            {
+                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+                 result.reason_codes.push_back(reason_code);
+
+            try
+            {
+                 // Confirm the registered Operation identity.
+                 if (registered_operation->getOperationId() != *operation_id)
+                 {
+                    result.reason_codes.push_back("FINAL_VALIDATION_OPERATION_IDENTITY_UNCONFIRMED");
+                    return result;
+                 }
+
+                 // Confirm the exact lifecycle state.
+                 if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+                 {
+                    result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_NOT_APPLICABLE");
+                    return result;
+                 }
+
+                // Confirm exactly one attempt exists.
+                if (registered_operation->getAttemptCount() != 1)
                 {
-                    result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_EXCEPTION");
+                   result.reason_codes.push_back("FINAL_VALIDATION_ATTEMPT_COUNT_UNCONFIRMED");
+                   return result;
                 }
 
-                return result;
-            };
+               // Independently inspect the generated initial attempt.
+               if (!generated_attempt_id.has_value())
+               {
+                  result.reason_codes.push_back("FINAL_VALIDATION_INITIAL_ATTEMPT_ID_UNAVAILABLE");
+                  return result;
+               }
+
+               const auto attempt_lookup = registered_operation->findAttempt(*generated_attempt_id);
+
+               if (!attempt_lookup.has_value())
+               {
+                  result.reason_codes.push_back("FINAL_VALIDATION_INITIAL_ATTEMPT_NOT_FOUND");
+                  return result;
+               }
+
+               const ExecutionAttemptSnapshot& initial_attempt = *attempt_lookup;
+
+               if (initial_attempt.attempt_id != *generated_attempt_id ||
+                   initial_attempt.operation_id != *operation_id ||
+                   initial_attempt.attempt_number != 1 ||
+                   initial_attempt.status != ExecutionStatus::NOT_STARTED)
+               {
+                   result.reason_codes.push_back("FINAL_VALIDATION_INITIAL_ATTEMPT_HISTORY_UNCONFIRMED");
+                   return result;
+               }
+
+              // The exact initial state is confirmed. Runtime Controller
+              // may now authorize the final consistency failure.
+              LifecycleAuthorization failure_authorization{*operation_id, LifecycleState::VALIDATING, LifecycleState::FAILED,
+                   OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE, std::string(reason_code)};
+
+              const LifecycleTransitionResult failure_result = registered_operation->tryTransitionLifecycleState(failure_authorization);
+
+              if (failure_result != LifecycleTransitionResult::TRANSITIONED)
+              {
+                 result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_FAILED");
+                 return result;
+              }
+
+             // Confirm the resulting terminal state and stored failure context.
+             const auto& stored_failure_kind = registered_operation->getFailureKind();
+
+             const auto& stored_failure_detail = registered_operation->getFailureDetail();
+
+             if (registered_operation->getLifecycleState() == LifecycleState::FAILED &&
+                 stored_failure_kind.has_value() &&
+                 *stored_failure_kind == OperationFailureKind::FINAL_CONSISTENCY_VALIDATION_FAILURE &&
+                 stored_failure_detail.has_value() &&
+                 *stored_failure_detail == reason_code)
+             {
+                 return result;
+             }
+
+                 result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_NOT_CONFIRMED");
+         }
+         catch (...)
+         {
+               result.reason_codes.push_back("FINAL_VALIDATION_FAILURE_DISPOSITION_EXCEPTION");
+         }
+
+           return result;
+         };
+
+            auto failPreReadyCoordination = [&](const char* reason_code) -> bool
+            {
+            try
+            {
+               // Confirm the registered Operation identity.
+               if (registered_operation == nullptr || registered_operation->getOperationId() != *operation_id)
+               {
+                   return false;
+               }
+
+              // Confirm the exact lifecycle state.
+              if (registered_operation->getLifecycleState() != LifecycleState::VALIDATING)
+              {
+                  return false;
+              }
+
+             // Confirm exactly one attempt exists.
+             if (registered_operation->getAttemptCount() != 1)
+             {
+                 return false;
+             }
+
+            // Confirm the generated initial AttemptId is available.
+            if (!generated_attempt_id.has_value())
+            {
+                return false;
+            }
+
+            // Independently inspect the initial attempt.
+            const auto attempt_lookup = registered_operation->findAttempt(*generated_attempt_id);
+
+            if (!attempt_lookup.has_value())
+            {
+                return false;
+            }
+
+            const ExecutionAttemptSnapshot& initial_attempt = *attempt_lookup;
+
+            if (initial_attempt.attempt_id != *generated_attempt_id ||
+                initial_attempt.operation_id != *operation_id ||
+                initial_attempt.attempt_number != 1 ||
+                initial_attempt.status != ExecutionStatus::NOT_STARTED)
+            {
+                return false;
+            }
+
+           // Authorize terminal failure only after all checks pass.
+           LifecycleAuthorization failure_authorization{*operation_id, LifecycleState::VALIDATING, LifecycleState::FAILED,
+                OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE, std::string(reason_code)};
+
+            const LifecycleTransitionResult failure_result = registered_operation->tryTransitionLifecycleState(failure_authorization);
+
+            if (failure_result != LifecycleTransitionResult::TRANSITIONED)
+            {
+               return false;
+            }
+
+            // Confirm the resulting terminal state and failure context.
+            return registered_operation->getLifecycleState() == LifecycleState::FAILED &&
+               registered_operation->getFailureKind().has_value() &&
+               *registered_operation->getFailureKind() == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE &&
+               registered_operation->getFailureDetail().has_value() &&
+               *registered_operation->getFailureDetail() == reason_code;
+         }
+         catch (...)
+         {
+               return false;
+         }
+      };
 
             // The newly registered Operation must still be IDLE.
             try
@@ -693,20 +855,28 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
             }
             catch (...)
             {
-                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("OPERATION_INITIAL_LIFECYCLE_TRANSITION_EXCEPTION");
+                 result.reason_codes.push_back("OPERATION_INITIAL_LIFECYCLE_TRANSITION_EXCEPTION");
 
-                return result;
+                 const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::IDLE, 0, "OPERATION_INITIAL_LIFECYCLE_TRANSITION_EXCEPTION");
+
+                 result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
+                 return result;
             }
 
             if (transition_result != LifecycleTransitionResult::TRANSITIONED)
             {
-                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                result.reason_codes.push_back("OPERATION_INITIAL_LIFECYCLE_TRANSITION_FAILED");
+                 result.reason_codes.push_back("OPERATION_INITIAL_LIFECYCLE_TRANSITION_FAILED");
 
-                return result;
+                 const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::IDLE, 0, "OPERATION_INITIAL_LIFECYCLE_TRANSITION_FAILED");
+
+                 result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
+                 return result;
             }
 
             // The first attempt must be created while
@@ -752,7 +922,6 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
-            std::optional<AttemptId> generated_attempt_id{};
            // Step 1: Generate the AttemptId.
            try
            {
@@ -763,6 +932,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                result.reason_codes.push_back("FIRST_ATTEMPT_ID_GENERATION_EXCEPTION");
+
+               const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_ID_GENERATION_EXCEPTION");
+
+               result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
 
                return result;
            }
@@ -780,20 +953,29 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                }
                catch (...)
                {
-                       result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-                       result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_EXCEPTION");
+                      result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_EXCEPTION");
 
-                       return result;
-                }
+                      const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_CREATION_EXCEPTION");
+
+                      result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
+                      return result;
+
+               }
            }
            catch (...)
            {
-               result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+                result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
-               result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_CREATION_EXCEPTION");
+                result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_CREATION_EXCEPTION");
 
-               return result;
+                const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_AUTHORIZATION_CREATION_EXCEPTION");
+
+                result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
+                return result;
            }
 
           // Step 3: Interpret the attempt-creation result.
@@ -810,6 +992,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                         result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_ALREADY_USED");
 
+                        const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_AUTHORIZATION_ALREADY_USED");
+
+                        result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
                         return result;
                }
 
@@ -818,6 +1004,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                        result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                        result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_MISMATCH");
+
+                       const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_OPERATION_MISMATCH");
+
+                       result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
 
                        return result;
                }
@@ -828,6 +1018,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                       result.reason_codes.push_back("FIRST_ATTEMPT_AUTHORIZATION_STALE");
 
+                      const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_AUTHORIZATION_STALE");
+
+                      result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
                       return result;
                }
 
@@ -836,6 +1030,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
+
+                     const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_OPERATION_NOT_VALIDATING");
+
+                     result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
 
                      return result;
                }
@@ -846,6 +1044,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_ID_DUPLICATE");
 
+                     const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_ID_DUPLICATE");
+
+                     result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
                      return result;
                }
 
@@ -855,6 +1057,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_NUMBER_EXHAUSTED");
 
+                     const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_NUMBER_EXHAUSTED");
+
+                     result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+
                      return result;
                }
 
@@ -863,6 +1069,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_CREATION_RESULT_INVALID");
+
+                     const bool operation_failed = failRegisteredOperationCoordination(LifecycleState::VALIDATING, 0, "FIRST_ATTEMPT_CREATION_RESULT_INVALID");
+
+                     result.reason_codes.push_back(operation_failed ? "REGISTERED_OPERATION_TERMINALIZED" : "REGISTERED_OPERATION_TERMINALIZATION_FAILED");
 
                      return result;
                 }
@@ -887,6 +1097,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_ASSOCIATION_COUNT_CHECK_EXCEPTION");
 
+                     if (failPreReadyCoordination("FIRST_ATTEMPT_ASSOCIATION_COUNT_CHECK_EXCEPTION"))
+                     {
+                         result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                     }
+                     else
+                     {
+                         result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                     }
+
                      return result;
              }
 
@@ -907,6 +1126,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                      result.reason_codes.push_back("FIRST_ATTEMPT_LIFECYCLE_STATE_CHECK_EXCEPTION");
+
+                     if (failPreReadyCoordination("FIRST_ATTEMPT_LIFECYCLE_STATE_CHECK_EXCEPTION"))
+                     {
+                        result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                     }
+                     else
+                     {
+                        result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                     }
 
                      return result;
             }
@@ -953,6 +1181,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                 result.reason_codes.push_back("OPERATION_CONSISTENCY_SNAPSHOT_EXCEPTION");
 
+                if (failPreReadyCoordination("OPERATION_CONSISTENCY_SNAPSHOT_EXCEPTION"))
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                }
+                else
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                }
+
                 return result;
             }
 
@@ -988,6 +1225,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                 result.reason_codes.push_back("OPERATION_SNAPSHOT_ATTEMPT_COUNT_CHECK_EXCEPTION");
+
+                if (failPreReadyCoordination("OPERATION_SNAPSHOT_ATTEMPT_COUNT_CHECK_EXCEPTION"))
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                }
+                else
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                }
 
                 return result;
             }
@@ -1033,6 +1279,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                  result.reason_codes.push_back("FIRST_ATTEMPT_DETACHED_LOOKUP_EXCEPTION");
 
+                 if (failPreReadyCoordination("FIRST_ATTEMPT_DETACHED_LOOKUP_EXCEPTION"))
+                 {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                 }
+                 else
+                 {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                 }
+
                  return result;
             }
 
@@ -1062,6 +1317,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                 result.reason_codes.push_back("OPERATION_STATE_CHECK_BEFORE_READY_EXCEPTION");
 
+                if (failPreReadyCoordination("OPERATION_STATE_CHECK_BEFORE_READY_EXCEPTION"))
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                }
+                else
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                }
+
                 return result;
             }
 
@@ -1078,6 +1342,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
                 result.reason_codes.push_back("OPERATION_READY_TRANSITION_EXCEPTION");
 
+                if (failPreReadyCoordination("OPERATION_READY_TRANSITION_EXCEPTION"))
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                }
+                else
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                }
+
                 return result;
             }
 
@@ -1086,6 +1359,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
                 result.reason_codes.push_back("OPERATION_READY_TRANSITION_FAILED");
+
+                if (failPreReadyCoordination("OPERATION_READY_TRANSITION_FAILED"))
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZED");
+                }
+                else
+                {
+                    result.reason_codes.push_back("REGISTERED_OPERATION_TERMINALIZATION_FAILED");
+                }
 
                 return result;
             }
@@ -1111,36 +1393,179 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
-            auto failReadyOperation = [&](Operation& operation, OperationFailureKind failure_kind, const std::string& failure_detail) -> bool
-            {
-                try
-                {
-                    LifecycleAuthorization authorization{
-                        operation.getOperationId(),
-                        LifecycleState::READY,
-                        LifecycleState::FAILED,
-                        failure_kind,
-                        failure_detail
-                    };
+           auto failReadyOperation = [&](Operation& operation, OperationFailureKind failure_kind, const std::string& failure_detail) -> bool
+           {
+           try
+           {
+               // Confirm the exact registered Operation identity.
+               if (operation.getOperationId() != *operation_id)
+               {
+                  return false;
+               }
 
-                    const LifecycleTransitionResult transition_result = operation.tryTransitionLifecycleState(authorization);
+               if (&operation != registered_operation)
+               {
+                  return false;
+               }
 
-                    if (transition_result != LifecycleTransitionResult::TRANSITIONED)
-                    {
-                        return false;
-                    }
+              // Confirm the exact lifecycle state.
+              if (operation.getLifecycleState() != LifecycleState::READY)
+              {
+                 return false;
+              }
 
-                    return operation.getLifecycleState() == LifecycleState::FAILED &&
-                           operation.getFailureKind().has_value() &&
-                           *operation.getFailureKind() == failure_kind &&
-                           operation.getFailureDetail().has_value() &&
-                           *operation.getFailureDetail() == failure_detail;
-                }
-                catch (...)
-                {
-                    return false;
-                }
+             // Confirm exactly one initial attempt exists.
+             if (operation.getAttemptCount() != 1 || !generated_attempt_id.has_value())
+             {
+                 return false;
+             }
+
+             const auto attempt_lookup = operation.findAttempt(*generated_attempt_id);
+
+             if (!attempt_lookup.has_value())
+             {
+                return false;
+             }
+
+             const ExecutionAttemptSnapshot& initial_attempt = *attempt_lookup;
+
+             if (initial_attempt.attempt_id != *generated_attempt_id || initial_attempt.operation_id != *operation_id || initial_attempt.attempt_number != 1 ||
+                 initial_attempt.status != ExecutionStatus::NOT_STARTED)
+             {
+                return false;
+             }
+
+             // Confirm no pre-execution barrier has been retained.
+             const std::string operation_key = operation_id->getValue();
+
+             if (pending_pre_execution_barriers_.find(operation_key) != pending_pre_execution_barriers_.end())
+             {
+                 return false;
+             }
+
+             if (std::find(pending_barrier_order_.begin(), pending_barrier_order_.end(), operation_key) != pending_barrier_order_.end())
+             {
+                return false;
+             }
+
+            // Authorize terminal failure only after all checks pass.
+            LifecycleAuthorization authorization{
+            *operation_id,
+            LifecycleState::READY,
+            LifecycleState::FAILED,
+            failure_kind,
+            failure_detail
             };
+
+            const LifecycleTransitionResult transition_result = operation.tryTransitionLifecycleState(authorization);
+
+            if (transition_result != LifecycleTransitionResult::TRANSITIONED)
+            {
+                return false;
+            }
+
+            // Confirm the resulting terminal state and failure context.
+            return operation.getLifecycleState() == LifecycleState::FAILED &&
+               operation.getFailureKind().has_value() &&
+               *operation.getFailureKind() == failure_kind &&
+               operation.getFailureDetail().has_value() &&
+               *operation.getFailureDetail() == failure_detail;
+         }
+         catch (...)
+         {
+             return false;
+         }
+       };
+
+      auto failPreExecutionAppendDisposition = [&](Operation& operation, const std::string& failure_detail) -> bool
+      {
+         try
+         {
+            // Confirm the exact registered Operation identity.
+            if (operation.getOperationId() != *operation_id || &operation != registered_operation)
+            {
+                return false;
+            }
+
+            // Confirm READY lifecycle and exactly one initial attempt.
+            if (operation.getLifecycleState() != LifecycleState::READY || operation.getAttemptCount() != 1 || !generated_attempt_id.has_value())
+            {
+                return false;
+            }
+
+            // Confirm the initial attempt's identity and status.
+            const auto attempt_lookup = operation.findAttempt(*generated_attempt_id);
+
+            if (!attempt_lookup.has_value())
+            {
+               return false;
+            }
+
+            const ExecutionAttemptSnapshot& initial_attempt = *attempt_lookup;
+
+            if (initial_attempt.attempt_id != *generated_attempt_id ||
+            initial_attempt.operation_id != *operation_id ||
+            initial_attempt.attempt_number != 1 ||
+            initial_attempt.status != ExecutionStatus::NOT_STARTED)
+            {
+                return false;
+            }
+
+            const std::string operation_key = operation_id->getValue();
+
+            // Unlike failReadyOperation, this path requires a retained barrier.
+            const auto barrier_iterator = pending_pre_execution_barriers_.find(operation_key);
+
+            if (barrier_iterator == pending_pre_execution_barriers_.end())
+            {
+               return false;
+            }
+
+            // Confirm that the retained event belongs to this Operation
+            // and its initial attempt.
+            const auto& payload = barrier_iterator->second.event.getData().payload;
+
+            const auto* event = std::get_if<ExecutionAuthorizationIntentEvent>(&payload);
+
+            if (event == nullptr || event->operation_id != *operation_id || event->attempt_id != *generated_attempt_id || event->attempt_number != 1)
+            {
+                return false;
+            }
+
+           // Confirm exactly one corresponding ordered-index entry.
+           if (std::count(pending_barrier_order_.begin(), pending_barrier_order_.end(), operation_key) != 1)
+           {
+                return false;
+           }
+
+           // Authorize terminal failure only after all checks pass.
+            LifecycleAuthorization authorization{
+            *operation_id,
+            LifecycleState::READY,
+            LifecycleState::FAILED,
+            OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE,
+            failure_detail
+            };
+
+           const LifecycleTransitionResult transition_result = operation.tryTransitionLifecycleState(authorization);
+
+           if (transition_result != LifecycleTransitionResult::TRANSITIONED)
+           {
+                return false;
+           }
+
+           // Confirm terminal state and exact failure context.
+           return operation.getLifecycleState() == LifecycleState::FAILED &&
+            operation.getFailureKind().has_value() &&
+            *operation.getFailureKind() ==  OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE &&
+            operation.getFailureDetail().has_value() &&
+            *operation.getFailureDetail() == failure_detail;
+       }
+       catch (...)
+       {
+            return false;
+       }
+    };
 
             // Stage 10: Create and retain the required
             // pre-execution authorization-intent event.
@@ -1149,19 +1574,10 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
             try
             {
-                EventData event_data{
-                    EventDomain::RUNTIME,
-                    EventSource::RUNTIME_CONTROLLER,
-                    ExecutionAuthorizationIntentEvent{
-                        *operation_id,
-                        *generated_attempt_id,
-                        1
-                    }
+                EventData event_data{EventDomain::RUNTIME, EventSource::RUNTIME_CONTROLLER, ExecutionAuthorizationIntentEvent{*operation_id, *generated_attempt_id, 1}
                 };
 
-                pending_event.emplace(
-                    event_logger_service_.createEvent(std::move(event_data))
-                );
+                pending_event.emplace(event_logger_service_.createEvent(std::move(event_data)));
             }
             catch (...)
             {
@@ -1294,6 +1710,52 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                 return result;
             }
 
+            auto failPreExecutionAppend = [&](const std::string& failure_detail, const char* reason_code, const char* disposition_failure_reason,
+            const char* barrier_order_missing_reason) -> bool
+            {
+                // Check the ordered index before changing the Operation.
+                const auto order_iterator = std::find(pending_barrier_order_.begin(), pending_barrier_order_.end(), operation_key);
+
+                const bool order_entry_found = order_iterator != pending_barrier_order_.end();
+
+                // A definitive Logger failure requires terminal Operation failure.
+                const bool operation_failed = failPreExecutionAppendDisposition(*registered_operation, failure_detail);
+
+                if (!operation_failed)
+                {
+                   barrier_iterator->second.state = PreExecutionBarrierState::TERMINAL_FAILURE;
+
+                   result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                   result.reason_codes.push_back(disposition_failure_reason);
+
+                   return false;
+                }
+
+                // Operation failure is confirmed, but the ordered index is inconsistent.
+                // Retain the barrier rather than partially retiring it.
+                if (!order_entry_found)
+                {
+                   barrier_iterator->second.state = PreExecutionBarrierState::TERMINAL_FAILURE;
+
+                   result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+                   result.reason_codes.push_back(barrier_order_missing_reason);
+
+                   return false;
+                }
+
+               // Both structures can now be retired consistently.
+               pending_barrier_order_.erase(order_iterator);
+               pending_pre_execution_barriers_.erase(barrier_iterator);
+
+               result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
+
+               result.reason_codes.push_back(reason_code);
+
+               return true;
+            };
+
             switch (submission_result.status)
             {
                 case EventSubmissionStatus::QUEUED:
@@ -1361,8 +1823,16 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                             return result;
                         }
 
+                /*2*/   case EventCompletionStatus::TERMINAL_FAILURE:
+                        {
+                             failPreExecutionAppend("PRE_EXECUTION_EVENT_APPEND_TERMINAL_FAILURE", "PRE_EXECUTION_EVENT_APPEND_TERMINAL_FAILURE",
+                             "PRE_EXECUTION_EVENT_APPEND_TERMINAL_FAILURE_DISPOSITION_FAILED","PRE_EXECUTION_EVENT_APPEND_TERMINAL_FAILURE_BARRIER_ORDER_ENTRY_MISSING"
+                              );
+
+                             return result;
+                        }
+
                         case EventCompletionStatus::NOT_FOUND:
-                        case EventCompletionStatus::TERMINAL_FAILURE:
                         default:
                         {
                             barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
@@ -1376,26 +1846,20 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                     }
                 }
 
-                case EventSubmissionStatus::INVALID_EVENT:
+/*3*/                case EventSubmissionStatus::INVALID_EVENT:
                 {
-                    barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+                     failPreExecutionAppend("PRE_EXECUTION_EVENT_INVALID", "PRE_EXECUTION_EVENT_INVALID", "PRE_EXECUTION_EVENT_INVALID_FAILURE_DISPOSITION_FAILED",
+                     "PRE_EXECUTION_EVENT_INVALID_BARRIER_ORDER_ENTRY_MISSING");
 
-                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_INVALID");
-
-                    return result;
+                     return result;
                 }
 
                 case EventSubmissionStatus::EVENT_ID_CONFLICT:
                 {
-                    barrier_iterator->second.state = PreExecutionBarrierState::LOGGER_STATE_ERROR;
+                     failPreExecutionAppend("PRE_EXECUTION_EVENT_ID_CONFLICT", "PRE_EXECUTION_EVENT_ID_CONFLICT",
+                     "PRE_EXECUTION_EVENT_ID_CONFLICT_FAILURE_DISPOSITION_FAILED", "PRE_EXECUTION_EVENT_ID_CONFLICT_BARRIER_ORDER_ENTRY_MISSING");
 
-                    result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
-
-                    result.reason_codes.push_back("PRE_EXECUTION_EVENT_ID_CONFLICT");
-
-                    return result;
+                      return result;
                 }
 
                 default:
@@ -1665,6 +2129,160 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         applyCompletionStatus(barrier, completion_status);
     }
 
+    // Step 4.5: Propagate terminal pre-execution append failures
+    // to their Operations before retiring the barriers.
+    //
+    // A terminal barrier must never remain attached to an Operation
+    // in READY, and it must never be dispatched for execution.
+
+    auto order_iterator = pending_barrier_order_.begin();
+
+    std::vector<std::string> terminal_barriers_to_retire{};
+    terminal_barriers_to_retire.reserve(pending_barrier_order_.size());
+
+    while (order_iterator != pending_barrier_order_.end())
+    {
+        const std::string& operation_key = *order_iterator;
+
+        auto barrier_iterator = pending_pre_execution_barriers_.find(operation_key);
+
+        if (barrier_iterator == pending_pre_execution_barriers_.end())
+        {
+            throw std::logic_error("Pending barrier order references a missing barrier during terminal failure processing.");
+        }
+
+        PendingPreExecutionBarrier& barrier = barrier_iterator->second;
+
+        if (barrier.state != PreExecutionBarrierState::TERMINAL_FAILURE)
+        {
+            ++order_iterator;
+            continue;
+        }
+
+        const auto& event_payload = std::get<ExecutionAuthorizationIntentEvent>(barrier.event.getData().payload);
+
+        const OperationId& operation_id = event_payload.operation_id;
+        const AttemptId& attempt_id = event_payload.attempt_id;
+        const std::uint32_t attempt_number = event_payload.attempt_number;
+
+        // The ordered key and event identity must agree.
+        if (operation_id.getValue() != operation_key)
+        {
+            throw std::logic_error("Terminal barrier key does not match its OperationId.");
+        }
+
+        // Retrieve the registered Operation.
+        Operation* operation = nullptr;
+
+        try
+        {
+            operation = operation_registry_.findOperation(operation_id);
+        }
+        catch (...)
+        {
+            throw std::logic_error("OperationRegistry lookup failed for a terminal pre-execution barrier.");
+        }
+
+        if (operation == nullptr)
+        {
+            throw std::logic_error("Terminal pre-execution barrier references an unregistered Operation.");
+        }
+
+        // Validate Operation identity.
+        if (operation->getOperationId() != operation_id)
+        {
+            throw std::logic_error("Registered Operation identity does not match its terminal barrier.");
+        }
+
+        // Validate the associated initial attempt.
+        if (operation->getAttemptCount() != 1)
+        {
+            throw std::logic_error("Terminal pre-execution barrier does not reference an Operation with exactly one attempt.");
+        }
+
+        const auto attempt_snapshot = operation->findAttempt(attempt_id);
+
+        if (!attempt_snapshot.has_value())
+        {
+            throw std::logic_error("Terminal pre-execution barrier references a missing attempt.");
+        }
+
+        if (attempt_snapshot->operation_id != operation_id ||
+            attempt_snapshot->attempt_id != attempt_id ||
+            attempt_snapshot->attempt_number != attempt_number ||
+            attempt_snapshot->attempt_number != 1 ||
+            attempt_snapshot->status != ExecutionStatus::NOT_STARTED)
+        {
+            throw std::logic_error("Initial attempt does not match its terminal pre-execution barrier.");
+        }
+
+        // The Logger did not confirm the required pre-execution event.
+        // Therefore the Operation must fail before execution is authorized.
+        const std::string failure_detail = "PRE_EXECUTION_EVENT_APPEND_TERMINAL_FAILURE";
+
+        if (operation->getLifecycleState() == LifecycleState::READY)
+        {
+            LifecycleAuthorization lifecycle_authorization{
+                operation_id,
+                LifecycleState::READY,
+                LifecycleState::FAILED,
+                OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE,
+                failure_detail
+            };
+
+            const LifecycleTransitionResult transition_result = operation->tryTransitionLifecycleState(lifecycle_authorization);
+
+            if (transition_result != LifecycleTransitionResult::TRANSITIONED)
+            {
+                throw std::logic_error("Operation could not transition from READY to FAILED after terminal pre-execution append failure.");
+            }
+        }
+        else if (operation->getLifecycleState() == LifecycleState::FAILED)
+        {
+            // Permit safe completion if the Operation transition succeeded
+            // during an earlier call but barrier retirement did not complete.
+            if (!operation->getFailureKind().has_value() ||
+                *operation->getFailureKind() != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE ||
+                !operation->getFailureDetail().has_value() ||
+                *operation->getFailureDetail() != failure_detail)
+            {
+                throw std::logic_error("Operation is FAILED with a different failure context than its terminal barrier.");
+            }
+        }
+        else
+        {
+            throw std::logic_error("Operation is not READY or consistently FAILED during terminal append failure processing.");
+        }
+
+        // Verify the final Operation state and failure context.
+        if (operation->getLifecycleState() != LifecycleState::FAILED ||
+            !operation->getFailureKind().has_value() ||
+            *operation->getFailureKind() != OperationFailureKind::PRE_EXECUTION_EVENT_APPEND_FAILURE ||
+            !operation->getFailureDetail().has_value() ||
+            *operation->getFailureDetail() != failure_detail)
+        {
+            throw std::logic_error("Operation failure disposition could not be confirmed after terminal pre-execution append failure.");
+        }
+
+        // Verify that the attempt was not advanced.
+        const auto final_attempt_snapshot = operation->findAttempt(attempt_id);
+
+        if (!final_attempt_snapshot.has_value() ||
+            final_attempt_snapshot->operation_id != operation_id ||
+            final_attempt_snapshot->attempt_id != attempt_id ||
+            final_attempt_snapshot->attempt_number != attempt_number ||
+            final_attempt_snapshot->status != ExecutionStatus::NOT_STARTED)
+        {
+            throw std::logic_error("Initial attempt changed while processing terminal pre-execution append failure.");
+        }
+
+        // Retire the barrier only after the Operation failure disposition
+        // and unchanged attempt state have both been confirmed.
+        terminal_barriers_to_retire.push_back(operation_key);
+
+        ++order_iterator;
+    }
+
     // Step 5: Capture an ordered snapshot before removing
     // barriers that are about to be handed off for execution.
 
@@ -1690,6 +2308,25 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
     // Reserve result capacity before invoking any environment action.
     //result.execution_results.reserve(confirmed_operation_keys.size());
+
+    // Retire terminal barriers only after their final states
+    // have been included in the advancement result.
+
+    for (const std::string& operation_key : terminal_barriers_to_retire)
+    {
+         const auto barrier_iterator = pending_pre_execution_barriers_.find(operation_key);
+
+         const auto order_iterator = std::find(pending_barrier_order_.begin(), pending_barrier_order_.end(), operation_key);
+
+         if (barrier_iterator == pending_pre_execution_barriers_.end() || order_iterator == pending_barrier_order_.end() ||
+             barrier_iterator->second.state != PreExecutionBarrierState::TERMINAL_FAILURE)
+         {
+             throw std::logic_error("Terminal barrier bookkeeping changed before retirement.");
+         }
+
+         pending_pre_execution_barriers_.erase(barrier_iterator);
+         pending_barrier_order_.erase(order_iterator);
+    }
 
     // Step 6: Process confirmed barriers in deterministic order.
     //

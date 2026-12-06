@@ -84,6 +84,7 @@ add_library(tests OBJECT
     tests/event_logger/execution_authorization_intent_event_compile_time_test.cpp
     tests/event_logger/event_logger_runtime_service_compile_time_test.cpp
     tests/operation/verification_status_update_authorization_compile_time_test.cpp
+    tests/runtime_controller/operation_result_retrieval_compile_time_test.cpp
     tests/event_logger/event_history_reader_compile_time_test.cpp
     tests/event_logger/event_history_query_compile_time_test.cpp
     tests/event_logger/live_event_log_view_compile_time_test.cpp

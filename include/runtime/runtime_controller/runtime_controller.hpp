@@ -15,6 +15,7 @@
 #include "runtime/runtime_controller/pending_pre_execution_barrier.hpp"
 #include "runtime/runtime_controller/advance_pending_operations_result.hpp"
 #include "runtime/restriction_registry/restriction_id.hpp"
+#include "runtime/operation/operation_snapshot.hpp"
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,9 @@ public:
         IClock& clock,
         IdentifierProvider& identifier_provider
     );
+
+    [[nodiscard]]
+    std::optional<OperationSnapshot> getOperationResult(const OperationId& operation_id) const;
 
     RuntimeController(const RuntimeController&) = delete;
     RuntimeController& operator=(const RuntimeController&) = delete;
@@ -62,9 +66,13 @@ private:
     IdentifierProvider& identifier_provider_;
     bool runtime_coordination_hold_active_{false};
     std::optional<RestrictionId> runtime_coordination_restriction_id_{};
+    bool unresolved_operation_hold_active_{false};
+    std::optional<RestrictionId> unresolved_operation_restriction_id_{};
 
     [[nodiscard]]
     RestrictionRegistrationResult activateRuntimeCoordinationHold(const std::string& reason);
+
+    void activateUnresolvedOperationHold(const OperationId& operation_id, const AttemptId& attempt_id) noexcept;
 };
 
 } // namespace runtime

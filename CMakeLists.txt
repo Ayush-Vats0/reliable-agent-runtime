@@ -45,6 +45,10 @@ add_library(runtime
     src/event_logger/event_log_viewer_session.cpp
     src/environment_integration/environment_integration.cpp
     src/simulated_environment/warehouse_environment_integration_factory.cpp
+    src/recovery/recovery_policy_configuration_validator.cpp
+    src/recovery/recovery_policy.cpp
+    src/recovery/reconciliation_configuration_validator.cpp
+    src/recovery/reconciliation_coordinator.cpp
 )
 
 target_include_directories(runtime
@@ -91,6 +95,10 @@ add_library(tests OBJECT
     tests/event_logger/historical_event_records_view_compile_time_test.cpp
     tests/event_logger/event_log_terminal_presenter_compile_time_test.cpp
     tests/event_logger/event_log_viewer_session_compile_time_test.cpp
+    tests/recovery/recovery_failure_class_compile_time_test.cpp
+    tests/recovery/retry_safety_compile_time_test.cpp
+    tests/recovery/recovery_policy_contract_compile_time_test.cpp
+    tests/recovery/reconciliation_contract_compile_time_test.cpp
 )
 
 target_include_directories(tests

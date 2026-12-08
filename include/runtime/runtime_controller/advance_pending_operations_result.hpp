@@ -9,6 +9,8 @@
 #include "runtime/operation/attempt_id.hpp"
 #include "runtime/operation/lifecycle_state.hpp"
 #include "runtime/operation/execution_status.hpp"
+#include "runtime/recovery/reconciliation_result.hpp"
+#include <utility>
 #include <string>
 #include <optional>
 #include <vector>
@@ -50,7 +52,10 @@ enum class CoordinationFailureStage
     VERIFICATION_OUTCOME_UPDATE,
     VERIFICATION_PRECONDITION_VALIDATION,
     VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-    VERIFICATION_RESULT_LIFECYCLE_TRANSITION
+    VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+    RECONCILIATION_CANDIDATE_VALIDATION,
+    RECONCILIATION_QUERY_INVOCATION,
+    RECONCILIATION_RESULT_RETENTION
 };
 
 struct CoordinationFailure final
@@ -62,6 +67,24 @@ struct CoordinationFailure final
     std::optional<ExecutionStatus> retained_execution_status;
     std::optional<verification::VerificationOutcome> retained_verification_outcome;
     std::string detail;
+};
+
+struct ReconciliationAttemptResult final
+{
+    OperationId operation_id;
+    AttemptId attempt_id;
+    recovery::ReconciliationResult reconciliation_result;
+
+    ReconciliationAttemptResult(
+        const OperationId& operation_id_value,
+        const AttemptId& attempt_id_value,
+        recovery::ReconciliationResult&& reconciliation_result_value
+    )
+        : operation_id(operation_id_value),
+          attempt_id(attempt_id_value),
+          reconciliation_result(std::move(reconciliation_result_value))
+    {
+    }
 };
 
 struct AdvancePendingOperationsResult final
@@ -79,6 +102,8 @@ struct AdvancePendingOperationsResult final
     std::vector<execution::ExecutionResult> execution_results{};
 
     std::vector<verification::VerificationResult> verification_results{};
+
+    std::vector<ReconciliationAttemptResult> reconciliation_results{};
 
     std::optional<CoordinationFailure> coordination_failure{};
 };

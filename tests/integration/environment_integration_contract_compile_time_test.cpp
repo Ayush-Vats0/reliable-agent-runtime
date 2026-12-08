@@ -49,9 +49,20 @@ using ExpectedFactorySignature = std::shared_ptr<const EnvironmentIntegration> (
 static_assert(std::is_same_v<decltype(&WarehouseEnvironmentIntegrationFactory::create), ExpectedFactorySignature>);
 
 // RuntimeController must accept the aggregate as shared ownership.
-static_assert(std::is_constructible_v<RuntimeController, std::shared_ptr<const EnvironmentIntegration>, runtime::IEventLoggerRuntimeService&,
-        runtime::RestrictionRegistry&, runtime::AdmissionController&, runtime::OperationRegistry&, ActionExecutor&, runtime::IClock&,
-        runtime::IdentifierProvider&>, "RuntimeController must accept the EnvironmentIntegration and Event Logger services.");
+static_assert(std::is_constructible_v<
+        RuntimeController,
+        std::shared_ptr<const EnvironmentIntegration>,
+        runtime::IEventLoggerRuntimeService&,
+        runtime::RestrictionRegistry&,
+        runtime::AdmissionController&,
+        runtime::OperationRegistry&,
+        ActionExecutor&,
+        runtime::IClock&,
+        runtime::IdentifierProvider&,
+        runtime::recovery::RecoveryPolicyConfiguration const&,
+        runtime::recovery::ReconciliationConfiguration const&
+        >,
+        "RuntimeController must accept the EnvironmentIntegration and Event Logger services.");
 
 // ActionExecutor's binding check must be read-only and noexcept.
 static_assert(std::is_same_v<decltype(std::declval<const ActionExecutor&>().isBoundTo(std::declval<const EnvironmentExecutionPort&>())), bool>);

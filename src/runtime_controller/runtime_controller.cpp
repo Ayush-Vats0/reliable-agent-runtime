@@ -24,6 +24,10 @@
 #include "runtime/execution/execution_outcome.hpp"
 #include "runtime/operation/verification_status_update_authorization.hpp"
 #include "runtime/operation_registry/operation_registry.hpp"
+#include "runtime/recovery/recovery_decision_context.hpp"
+#include "runtime/recovery/recovery_failure_class.hpp"
+#include "runtime/recovery/retry_safety.hpp"
+#include "runtime/recovery/recovery_decision.hpp"
 #include <string>
 #include <optional>
 #include <utility>
@@ -2584,6 +2588,913 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
          return true;
      };
 
+     
+    // Shared verification processing for normal execution and
+    // reconciliation-confirmed execution success.
+    //
+    // The caller must first establish the Operation's VERIFYING
+    // lifecycle state. This helper validates that precondition again.
+    //
+    // Returns:
+    //   A verification outcome when processing succeeds.
+    //   std::nullopt when a coordination failure is recorded.
+
+    auto processConfirmedSuccessVerification = [&](
+        Operation* operation,
+        const OperationId& operation_id,
+        const AttemptId& attempt_id,
+        std::uint32_t attempt_number,
+        const execution::ExecutionResult& execution_result,
+        std::optional<verification::VerificationOutcome> expected_previous_outcome
+    ) -> std::optional<verification::VerificationOutcome>
+    {
+        if (operation == nullptr)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Verification precondition failed: Operation pointer was null.",
+                expected_previous_outcome);
+
+            return std::nullopt;
+        }
+
+        // Step 1: Validate the execution result identity and outcome.
+
+        if (execution_result.operationId() != operation_id ||
+            execution_result.attemptId() != attempt_id ||
+            execution_result.outcome() != execution::ExecutionOutcome::CONFIRMED_SUCCESS)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Verification precondition failed: ExecutionResult identity or outcome was invalid.",
+                expected_previous_outcome);
+
+            return std::nullopt;
+        }
+
+        // Step 2: Validate the Operation lifecycle.
+
+        const auto lifecycle_state_result = invokeOperation([&]()
+        {
+            return operation->getLifecycleState();
+        }, operation_id, attempt_id,
+           CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+           LifecycleState::VERIFYING,
+           ExecutionStatus::SUCCEEDED,
+           "Operation::getLifecycleState() threw while validating the verification precondition: ",
+           expected_previous_outcome);
+
+        if (!lifecycle_state_result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        if (*lifecycle_state_result != LifecycleState::VERIFYING)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Verification precondition failed: Operation was not in VERIFYING.",
+                expected_previous_outcome);
+
+            return std::nullopt;
+        }
+
+        // Step 3: Retrieve the Operation-owned validated expected outcome.
+
+        const auto expected_outcome_result = invokeOperation([&]()
+        {
+            return operation->getValidatedExpectedOutcome();
+        }, operation_id, attempt_id,
+           CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+           LifecycleState::VERIFYING,
+           ExecutionStatus::SUCCEEDED,
+           "Operation::getValidatedExpectedOutcome() threw while preparing verification: ",
+           expected_previous_outcome);
+
+        if (!expected_outcome_result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        const auto expected_outcome = *expected_outcome_result;
+
+        if (!expected_outcome)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Verification precondition failed: Operation has no validated expected outcome.",
+                expected_previous_outcome);
+
+            return std::nullopt;
+        }
+
+        // Step 4: Retrieve and validate the exact attempt before
+        // invoking the verifier.
+
+        const auto attempt_result = invokeOperation([&]()
+        {
+            return operation->findAttempt(attempt_id);
+        }, operation_id, attempt_id,
+           CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+           LifecycleState::VERIFYING,
+           ExecutionStatus::SUCCEEDED,
+           "Operation::findAttempt() threw while validating the verification attempt: ",
+           expected_previous_outcome);
+
+        if (!attempt_result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        if (!attempt_result->has_value())
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                std::nullopt,
+                "Verification precondition failed: Attempt was missing.",
+                expected_previous_outcome);
+
+            return std::nullopt;
+        }
+
+        const ExecutionAttemptSnapshot& attempt_snapshot = **attempt_result;
+
+        if (attempt_snapshot.operation_id != operation_id ||
+            attempt_snapshot.attempt_id != attempt_id ||
+            attempt_snapshot.attempt_number != attempt_number ||
+            attempt_snapshot.status != ExecutionStatus::SUCCEEDED ||
+            attempt_snapshot.verification_outcome != expected_previous_outcome)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                attempt_snapshot.status,
+                "Verification precondition failed: Attempt identity, status, or previously retained verification outcome was inconsistent.",
+                attempt_snapshot.verification_outcome);
+
+            return std::nullopt;
+        }
+
+        // Step 5: Invoke the EnvironmentVerifier.
+        //
+        // Verifier exceptions become ERROR outcomes. They must not
+        // rewrite the confirmed execution status.
+
+        verification::VerificationResult verification_result = [&]()
+        {
+            try
+            {
+                return environment_integration_->verifier().verify(
+                    execution_result.operationId(),
+                    execution_result.attemptId(),
+                    *expected_outcome,
+                    execution_result.evidence());
+            }
+            catch (...)
+            {
+                return verification::VerificationResult{
+                    operation_id,
+                    attempt_id,
+                    verification::VerificationOutcome::ERROR
+                };
+            }
+        }();
+
+        // Step 6: Validate verifier result identity.
+
+        if (verification_result.operationId() != operation_id ||
+            verification_result.attemptId() != attempt_id)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Verifier returned a VerificationResult belonging to a different Operation or Attempt.");
+
+            return std::nullopt;
+        }
+
+        // Step 7: Validate the returned verification outcome.
+
+        switch (verification_result.outcome())
+        {
+            case verification::VerificationOutcome::MATCH:
+            case verification::VerificationOutcome::MISMATCH:
+            case verification::VerificationOutcome::UNABLE_TO_VERIFY:
+            case verification::VerificationOutcome::ERROR:
+            {
+                break;
+            }
+
+            case verification::VerificationOutcome::NOT_APPLICABLE:
+            default:
+            {
+                recordCoordinationFailure(
+                    operation_id,
+                    attempt_id,
+                    CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                    LifecycleState::VERIFYING,
+                    ExecutionStatus::SUCCEEDED,
+                    "Verifier contract violation: An invalid verification outcome was returned.");
+
+                return std::nullopt;
+            }
+        }
+
+        // Step 8: Retain the result in the advancement result.
+
+        result.verification_results.push_back(std::move(verification_result));
+
+        const verification::VerificationResult& retained_verification_result =
+            result.verification_results.back();
+
+        // Step 9: Update the Operation-owned attempt verification outcome.
+
+        VerificationStatusUpdateAuthorization verification_authorization{
+            operation_id,
+            attempt_id,
+            expected_previous_outcome,
+            retained_verification_result.outcome()
+        };
+
+        const auto verification_update_result = invokeOperation([&]()
+        {
+            return operation->tryUpdateVerificationOutcome(verification_authorization);
+        }, operation_id, attempt_id,
+           CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
+           LifecycleState::VERIFYING,
+           ExecutionStatus::SUCCEEDED,
+           "Operation::tryUpdateVerificationOutcome() threw while retaining the verification result: ",
+           retained_verification_result.outcome());
+
+        if (!verification_update_result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        if (*verification_update_result != VerificationOutcomeUpdateResult::UPDATED)
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
+                LifecycleState::VERIFYING,
+                ExecutionStatus::SUCCEEDED,
+                "Runtime could not retain the verifier's outcome in the execution attempt.",
+                retained_verification_result.outcome());
+
+            return std::nullopt;
+        }
+
+        // Step 10: Validate the retained verification outcome.
+
+        const auto updated_attempt_result = invokeOperation([&]()
+        {
+            return operation->findAttempt(attempt_id);
+        }, operation_id, attempt_id,
+           CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+           LifecycleState::VERIFYING,
+           ExecutionStatus::SUCCEEDED,
+           "Operation::findAttempt() threw while validating the retained verification outcome: ",
+           retained_verification_result.outcome());
+
+        if (!updated_attempt_result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        if (!updated_attempt_result->has_value())
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                std::nullopt,
+                "Verification postcondition failed: Attempt was missing after the verification update.",
+                retained_verification_result.outcome());
+
+            return std::nullopt;
+        }
+
+        const ExecutionAttemptSnapshot& updated_attempt = **updated_attempt_result;
+
+        if (updated_attempt.operation_id != operation_id ||
+            updated_attempt.attempt_id != attempt_id ||
+            updated_attempt.attempt_number != attempt_number ||
+            updated_attempt.status != ExecutionStatus::SUCCEEDED ||
+            updated_attempt.verification_outcome != retained_verification_result.outcome())
+        {
+            recordCoordinationFailure(
+                operation_id,
+                attempt_id,
+                CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
+                LifecycleState::VERIFYING,
+                updated_attempt.status,
+                "Verification postcondition failed: Attempt did not retain the requested verification outcome.",
+                retained_verification_result.outcome());
+
+            return std::nullopt;
+        }
+
+        // Step 11: Handle outcomes that have an established lifecycle
+        // disposition at this stage.
+        //
+        // MISMATCH is returned to the caller for Recovery Policy handling.
+        // It must not be treated as successful completion.
+
+        if (retained_verification_result.outcome() == verification::VerificationOutcome::UNABLE_TO_VERIFY ||
+            retained_verification_result.outcome() == verification::VerificationOutcome::ERROR)
+        {
+            LifecycleAuthorization reconciliation_authorization{
+                operation_id,
+                LifecycleState::VERIFYING,
+                LifecycleState::RECONCILING
+            };
+
+            const auto transition_result = invokeOperation([&]()
+            {
+                return operation->tryTransitionLifecycleState(reconciliation_authorization);
+            }, operation_id, attempt_id,
+               CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+               LifecycleState::VERIFYING,
+               ExecutionStatus::SUCCEEDED,
+               "Operation::tryTransitionLifecycleState() threw while entering RECONCILING: ",
+               retained_verification_result.outcome());
+
+            if (!transition_result.has_value())
+            {
+                return std::nullopt;
+            }
+
+            if (*transition_result != LifecycleTransitionResult::TRANSITIONED)
+            {
+                recordCoordinationFailure(
+                    operation_id,
+                    attempt_id,
+                    CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                    LifecycleState::VERIFYING,
+                    ExecutionStatus::SUCCEEDED,
+                    "Operation failed to transition from VERIFYING to RECONCILING.",
+                    retained_verification_result.outcome());
+
+                return std::nullopt;
+            }
+
+            const auto resulting_state = invokeOperation([&]()
+            {
+                return operation->getLifecycleState();
+            }, operation_id, attempt_id,
+               CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+               LifecycleState::RECONCILING,
+               ExecutionStatus::SUCCEEDED,
+               "Operation::getLifecycleState() threw while validating RECONCILING: ",
+               retained_verification_result.outcome());
+
+            if (!resulting_state.has_value())
+            {
+                return std::nullopt;
+            }
+
+            if (*resulting_state != LifecycleState::RECONCILING)
+            {
+                recordCoordinationFailure(
+                    operation_id,
+                    attempt_id,
+                    CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                    LifecycleState::RECONCILING,
+                    ExecutionStatus::SUCCEEDED,
+                    "Verification postcondition failed: Operation did not retain RECONCILING.",
+                    retained_verification_result.outcome());
+
+                return std::nullopt;
+            }
+
+            if (!retainReconciliationTarget(
+                    operation_id,
+                    attempt_id,
+                    LifecycleState::RECONCILING,
+                    ExecutionStatus::SUCCEEDED,
+                    retained_verification_result.outcome()))
+            {
+                return std::nullopt;
+            }
+        }
+        else if (retained_verification_result.outcome() == verification::VerificationOutcome::MATCH)
+        {
+            LifecycleAuthorization completion_authorization{
+                operation_id,
+                LifecycleState::VERIFYING,
+                LifecycleState::COMPLETED
+            };
+
+            const auto transition_result = invokeOperation([&]()
+            {
+                return operation->tryTransitionLifecycleState(completion_authorization);
+            }, operation_id, attempt_id,
+               CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+               LifecycleState::VERIFYING,
+               ExecutionStatus::SUCCEEDED,
+               "Operation::tryTransitionLifecycleState() threw while completing MATCH verification: ",
+               retained_verification_result.outcome());
+
+            if (!transition_result.has_value())
+            {
+                return std::nullopt;
+            }
+
+            if (*transition_result != LifecycleTransitionResult::TRANSITIONED)
+            {
+                recordCoordinationFailure(
+                    operation_id,
+                    attempt_id,
+                    CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                    LifecycleState::VERIFYING,
+                    ExecutionStatus::SUCCEEDED,
+                    "Operation failed to transition from VERIFYING to COMPLETED.",
+                    retained_verification_result.outcome());
+
+                return std::nullopt;
+            }
+
+            const auto resulting_state = invokeOperation([&]()
+            {
+                return operation->getLifecycleState();
+            }, operation_id, attempt_id,
+               CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+               LifecycleState::COMPLETED,
+               ExecutionStatus::SUCCEEDED,
+               "Operation::getLifecycleState() threw while validating COMPLETED: ",
+               retained_verification_result.outcome());
+
+            if (!resulting_state.has_value())
+            {
+                return std::nullopt;
+            }
+
+            if (*resulting_state != LifecycleState::COMPLETED)
+            {
+                recordCoordinationFailure(
+                    operation_id,
+                    attempt_id,
+                    CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                    LifecycleState::COMPLETED,
+                    ExecutionStatus::SUCCEEDED,
+                    "Verification postcondition failed: Operation did not retain COMPLETED.",
+                    retained_verification_result.outcome());
+
+                return std::nullopt;
+            }
+        }
+
+        return retained_verification_result.outcome();
+    };
+
+    // Shared handling for a verification MISMATCH.
+    //
+    // Used by both normal execution and reconciliation-confirmed success.
+    // A mismatch does not change the confirmed execution status.
+    //
+    // Returns true only when the Operation has been safely finalized
+    // as FAILED. Returns false when a coordination failure is recorded.
+
+    auto processMismatchRecovery = [&](
+        Operation* operation,
+        const OperationId& operation_id,
+        const AttemptId& attempt_id,
+        std::uint32_t attempt_number,
+        bool reconciliation_target_expected ) -> bool
+    {
+        const CoordinationFailureStage failure_stage = CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION;
+
+        if (operation == nullptr)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                "Mismatch recovery received a null Operation.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.1: Validate Operation identity and lifecycle.
+
+        const auto operation_identity = invokeOperation([&]()
+        {
+            return operation->getOperationId();
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+           "Operation identity lookup failed during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!operation_identity.has_value())
+        {
+            return false;
+        }
+
+        if (*operation_identity != operation_id)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                "Mismatch recovery found an Operation identity mismatch.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        const auto lifecycle = invokeOperation([&]()
+        {
+            return operation->getLifecycleState();
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+           "Lifecycle lookup failed during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!lifecycle.has_value())
+        {
+            return false;
+        }
+
+        if (*lifecycle != LifecycleState::VERIFYING)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                "Mismatch recovery requires the Operation to be in VERIFYING.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.2: Validate the exact Attempt and retained MISMATCH.
+
+        const auto attempt_result = invokeOperation([&]()
+        {
+            return operation->findAttempt(attempt_id);
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+           "Attempt lookup failed during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!attempt_result.has_value())
+        {
+            return false;
+        }
+
+        if (!attempt_result->has_value())
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, std::nullopt,
+                "Mismatch recovery could not find the exact Attempt.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        const ExecutionAttemptSnapshot& attempt_snapshot = **attempt_result;
+
+        if (attempt_snapshot.operation_id != operation_id ||
+            attempt_snapshot.attempt_id != attempt_id ||
+            attempt_snapshot.attempt_number != attempt_number ||
+            attempt_snapshot.status != ExecutionStatus::SUCCEEDED ||
+            !attempt_snapshot.verification_outcome.has_value() ||
+            *attempt_snapshot.verification_outcome !=
+                verification::VerificationOutcome::MISMATCH)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, attempt_snapshot.status,
+                "Mismatch recovery found an inconsistent Attempt identity, status, or verification outcome.",
+                attempt_snapshot.verification_outcome);
+
+            return false;
+        }
+
+        // A reconciliation-triggered mismatch must still own the exact
+        // retained reconciliation target before any lifecycle mutation.
+
+        if (reconciliation_target_expected)
+        {
+            const auto record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+            if (record_iterator == operation_processing_records_.end() ||
+                !record_iterator->second.reconciliation_attempt_id.has_value() ||
+                *record_iterator->second.reconciliation_attempt_id != attempt_id)
+            {
+                recordCoordinationFailure(
+                    operation_id, attempt_id, failure_stage,
+                    LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                    "Mismatch recovery could not validate the exact reconciliation target.",
+                    verification::VerificationOutcome::MISMATCH);
+
+                return false;
+            }
+        }
+
+        // Step A6.5.3: Transition VERIFYING -> RECOVERING.
+        //
+        // The Attempt remains SUCCEEDED with verification outcome MISMATCH.
+
+        LifecycleAuthorization recovering_authorization{
+            operation_id,
+            LifecycleState::VERIFYING,
+            LifecycleState::RECOVERING };
+
+        const auto recovering_transition = invokeOperation([&]()
+        {
+            return operation->tryTransitionLifecycleState(recovering_authorization);
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+           "Lifecycle transition to RECOVERING threw during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!recovering_transition.has_value())
+        {
+            return false;
+        }
+
+        if (*recovering_transition != LifecycleTransitionResult::TRANSITIONED)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
+                "Operation could not transition from VERIFYING to RECOVERING after MISMATCH.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        const auto recovering_state = invokeOperation([&]()
+        {
+            return operation->getLifecycleState();
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+           "Lifecycle lookup failed after entering RECOVERING: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!recovering_state.has_value())
+        {
+            return false;
+        }
+
+        if (*recovering_state != LifecycleState::RECOVERING)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                "Lifecycle postcondition failed after entering RECOVERING.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.4: Evaluate the mismatch through Recovery Policy.
+
+        const auto attempts_used = invokeOperation([&]()
+        {
+            return operation->getAttemptCount();
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+           "Attempt count lookup failed during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!attempts_used.has_value())
+        {
+            return false;
+        }
+
+        if (*attempts_used == 0 || *attempts_used != static_cast<std::size_t>(attempt_number))
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                "Operation attempt count is inconsistent with the mismatched Attempt.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        std::optional<recovery::RecoveryDecision> recovery_decision;
+
+        try
+        {
+            const recovery::RecoveryDecisionContext recovery_context{
+                recovery::RecoveryFailureClass::OUTCOME_MISMATCH,
+                recovery::RetrySafety::NOT_ESTABLISHED,
+                static_cast<std::uint32_t>(*attempts_used)};
+
+            recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
+        }
+        catch (const std::exception& exception)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                std::string("RecoveryPolicy::evaluate() threw during mismatch recovery: ") + exception.what(),
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+        catch (...)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                "RecoveryPolicy::evaluate() threw an unknown exception during mismatch recovery.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                "Recovery Policy did not reject retry despite retry safety being NOT_ESTABLISHED.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.5: Finalize the Operation as FAILED.
+        //
+        // Do not change the Attempt's SUCCEEDED execution status.
+        // Do not create another Attempt.
+
+        LifecycleAuthorization failed_authorization{
+            operation_id,
+            LifecycleState::RECOVERING,
+            LifecycleState::FAILED,
+            OperationFailureKind::RECOVERY_NOT_PERMITTED,
+            "Recovery Policy rejected retry after verification outcome MISMATCH."
+        };
+
+        const auto failed_transition = invokeOperation([&]()
+        {
+            return operation->tryTransitionLifecycleState(failed_authorization);
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+           "Lifecycle transition to FAILED threw during mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!failed_transition.has_value())
+        {
+            return false;
+        }
+
+        if (*failed_transition != LifecycleTransitionResult::TRANSITIONED)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
+                "Operation could not transition from RECOVERING to FAILED after MISMATCH.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.6: Validate the terminal Operation and unchanged Attempt.
+
+        const auto terminal_snapshot = invokeOperation([&]()
+        {
+            return operation->createSnapshot();
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+           "Operation snapshot lookup failed after mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!terminal_snapshot.has_value())
+        {
+            return false;
+        }
+
+        if (terminal_snapshot->operation_id != operation_id ||
+            terminal_snapshot->lifecycle_state != LifecycleState::FAILED ||
+            !terminal_snapshot->failure_kind.has_value() ||
+            *terminal_snapshot->failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED ||
+            !terminal_snapshot->failure_detail.has_value() ||
+            terminal_snapshot->failure_detail->empty())
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+                "Terminal Operation postcondition failed after mismatch recovery.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        const auto terminal_attempt_result = invokeOperation([&]()
+        {
+            return operation->findAttempt(attempt_id);
+        }, operation_id, attempt_id, failure_stage,
+           LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+           "Terminal Attempt lookup failed after mismatch recovery: ",
+           verification::VerificationOutcome::MISMATCH);
+
+        if (!terminal_attempt_result.has_value())
+        {
+            return false;
+        }
+
+        if (!terminal_attempt_result->has_value())
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+                "Terminal Attempt lookup returned no Attempt after mismatch recovery.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        const ExecutionAttemptSnapshot& terminal_attempt = **terminal_attempt_result;
+
+        if (terminal_attempt.operation_id != operation_id ||
+            terminal_attempt.attempt_id != attempt_id ||
+            terminal_attempt.attempt_number != attempt_number ||
+            terminal_attempt.status != ExecutionStatus::SUCCEEDED ||
+            !terminal_attempt.verification_outcome.has_value() ||
+            *terminal_attempt.verification_outcome != verification::VerificationOutcome::MISMATCH)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+                "Attempt postcondition failed: confirmed execution success or MISMATCH was not preserved.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        if (!terminal_attempt.has_value() ||
+            terminal_attempt->operation_id != operation_id ||
+            terminal_attempt->attempt_id != attempt_id ||
+            terminal_attempt->attempt_number != attempt_number ||
+            terminal_attempt->status != ExecutionStatus::SUCCEEDED ||
+            !terminal_attempt->verification_outcome.has_value() ||
+            *terminal_attempt->verification_outcome != verification::VerificationOutcome::MISMATCH)
+        {
+            recordCoordinationFailure(
+                operation_id, attempt_id, failure_stage,
+                LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+                "Attempt postcondition failed: confirmed execution success or MISMATCH was not preserved.",
+                verification::VerificationOutcome::MISMATCH);
+
+            return false;
+        }
+
+        // Step A6.5.7: Retire the reconciliation target when applicable.
+
+        if (reconciliation_target_expected)
+        {
+            const auto record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+            if (record_iterator == operation_processing_records_.end() ||
+                !record_iterator->second.reconciliation_attempt_id.has_value() ||
+                *record_iterator->second.reconciliation_attempt_id != attempt_id)
+            {
+                recordCoordinationFailure(
+                    operation_id, attempt_id, failure_stage,
+                    LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
+                    "Terminal mismatched Operation could not retire its exact reconciliation target.",
+                    verification::VerificationOutcome::MISMATCH);
+
+                return false;
+            }
+
+            record_iterator->second.reconciliation_attempt_id.reset();
+        }
+
+        return true;
+    };
+
     // Step 1: Validate the consistency of the ordered barrier index
     // and the identity of every retained event.
 
@@ -3660,6 +4571,1620 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
              }
 
      }
+
+    // Step 5.1: Validate and classify retained reconciliation results.
+    //
+    // No Operation state is changed in this phase.
+    // Authoritative state updates belong to A6.
+    // Reconciliation exhaustion belongs to A7.
+
+    auto isRecognizedExecutionOutcome = [](execution::ExecutionOutcome outcome) -> bool
+    {
+        switch (outcome)
+        {
+            case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
+            case execution::ExecutionOutcome::CONFIRMED_FAILURE:
+            case execution::ExecutionOutcome::PENDING:
+            case execution::ExecutionOutcome::UNKNOWN:
+                return true;
+
+            default:
+                return false;
+        }
+    };
+
+    for (const ReconciliationAttemptResult& retained_reconciliation : result.reconciliation_results)
+    {
+        const recovery::ReconciliationResult& reconciliation = retained_reconciliation.reconciliation_result;
+
+        const recovery::ReconciliationDisposition disposition = reconciliation.disposition();
+
+        const auto& execution_result = reconciliation.executionResult();
+
+        const bool query_performed = reconciliation.queryPerformed();
+        const bool has_execution_result = execution_result.has_value();
+
+        const bool identity_matches = has_execution_result &&
+            execution_result->operationId() == retained_reconciliation.operation_id &&
+            execution_result->attemptId() == retained_reconciliation.attempt_id;
+
+        const bool recognized_execution_outcome = has_execution_result &&
+            isRecognizedExecutionOutcome(execution_result->outcome());
+
+        bool valid_result_contract = false;
+        std::string validation_error;
+
+        switch (disposition)
+        {
+            case recovery::ReconciliationDisposition::CONFIRMED_SUCCESS:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    identity_matches &&
+                    execution_result->outcome() == execution::ExecutionOutcome::CONFIRMED_SUCCESS;
+
+                validation_error = "CONFIRMED_SUCCESS requires a performed query and an identity-matching success result.";
+                break;
+            }
+            case recovery::ReconciliationDisposition::CONFIRMED_FAILURE:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    identity_matches &&
+                    execution_result->outcome() == execution::ExecutionOutcome::CONFIRMED_FAILURE;
+
+                validation_error = "CONFIRMED_FAILURE requires a performed query and an identity-matching failure result.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::PENDING:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    identity_matches &&
+                    execution_result->outcome() == execution::ExecutionOutcome::PENDING;
+
+                validation_error = "PENDING requires a performed query and an identity-matching PENDING result.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::UNKNOWN:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    identity_matches &&
+                    execution_result->outcome() == execution::ExecutionOutcome::UNKNOWN;
+
+                validation_error = "UNKNOWN requires a performed query and an identity-matching UNKNOWN result.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::NO_RECORDED_RESULT:
+            {
+                valid_result_contract = query_performed && !has_execution_result;
+
+                validation_error = "NO_RECORDED_RESULT requires a performed query and no returned execution result.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::QUERY_ERROR:
+            {
+                valid_result_contract = query_performed && !has_execution_result;
+
+                validation_error = "QUERY_ERROR requires a performed query and no returned execution result.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::QUERY_LIMIT_EXHAUSTED:
+            {
+                valid_result_contract = !query_performed && !has_execution_result;
+
+                validation_error = "QUERY_LIMIT_EXHAUSTED must not contain a query result or claim that a query was performed.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::PROCESSING_DURATION_EXHAUSTED:
+            {
+                valid_result_contract = !query_performed && !has_execution_result;
+
+                validation_error = "PROCESSING_DURATION_EXHAUSTED must not contain a query result or claim that a query was performed.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::INVALID_RESULT_IDENTITY:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    !identity_matches;
+
+                validation_error = "INVALID_RESULT_IDENTITY requires a performed query and a result with mismatched identity.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::INVALID_CONTEXT:
+            {
+                valid_result_contract = !query_performed && !has_execution_result;
+
+                validation_error = "INVALID_CONTEXT must not contain a query result or claim that a query was performed.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::INVALID_EXECUTION_RESULT:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    has_execution_result &&
+                    identity_matches &&
+                    !recognized_execution_outcome;
+
+                validation_error = "INVALID_EXECUTION_RESULT requires a performed query, matching identity, and an unrecognized execution outcome.";
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::CONFIGURATION_ERROR:
+            {
+                valid_result_contract =
+                    query_performed &&
+                    !has_execution_result;
+
+                validation_error = "CONFIGURATION_ERROR requires a performed query and no returned execution result.";
+                break;
+            }
+
+            default:
+            {
+                validation_error = "ReconciliationCoordinator returned an unrecognized disposition.";
+                break;
+            }
+        }
+
+        if (!valid_result_contract)
+        {
+            recordCoordinationFailure(
+                retained_reconciliation.operation_id,
+                retained_reconciliation.attempt_id,
+                CoordinationFailureStage::RECONCILIATION_RESULT_VALIDATION,
+                LifecycleState::RECONCILING,
+                std::nullopt,
+                "Reconciliation result contract validation failed: " + validation_error);
+
+            return result;
+        }
+
+        // disposition handling.
+        // add their state-processing logic to the
+        // corresponding authoritative and exhaustion cases.
+
+        switch (disposition)
+        {
+
+            case recovery::ReconciliationDisposition::CONFIRMED_SUCCESS:
+            {
+                // Step A6.3.1: Retrieve the authoritative execution evidence.
+
+                if (!execution_result.has_value())
+                {
+                    recordCoordinationFailure(
+                        retained_reconciliation.operation_id,
+                        retained_reconciliation.attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "CONFIRMED_SUCCESS disposition has no retained ExecutionResult.");
+
+                    return result;
+                }
+
+                const execution::ExecutionResult& confirmed_execution_result = *execution_result;
+
+                const OperationId& operation_id = retained_reconciliation.operation_id;
+
+                const AttemptId& attempt_id = retained_reconciliation.attempt_id;
+
+                // Step A6.3.2: Re-fetch the registered Operation.
+
+                Operation* operation = nullptr;
+
+                try
+                {
+                    operation = operation_registry_.findOperation(operation_id);
+                }
+                catch (const std::exception& exception)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        std::string("OperationRegistry lookup failed while processing CONFIRMED_SUCCESS: ") +
+                            exception.what());
+
+                    return result;
+                }
+                catch (...)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "OperationRegistry lookup threw an unknown exception while processing CONFIRMED_SUCCESS.");
+
+                    return result;
+                }
+
+                if (operation == nullptr)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "CONFIRMED_SUCCESS references an Operation that is no longer registered.");
+
+                    return result;
+                }
+
+                // Step A6.3.3: Validate the registered Operation identity.
+
+                const auto operation_identity_result = invokeOperation([&]()
+                {
+                    return operation->getOperationId();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING,
+                   std::nullopt,
+                   "Operation::getOperationId() threw while validating CONFIRMED_SUCCESS: ",
+                   std::nullopt);
+
+                if (!operation_identity_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*operation_identity_result != operation_id)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "CONFIRMED_SUCCESS Operation identity does not match the registered Operation.");
+
+                    return result;
+                }
+
+                // Step A6.3.4: Validate the current lifecycle state.
+
+                const auto lifecycle_result = invokeOperation([&]()
+                {
+                    return operation->getLifecycleState();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING,
+                   std::nullopt,
+                   "Operation::getLifecycleState() threw while validating CONFIRMED_SUCCESS: ",
+                   std::nullopt);
+
+                if (!lifecycle_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*lifecycle_result != LifecycleState::RECONCILING)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "CONFIRMED_SUCCESS requires the Operation to be in RECONCILING.");
+
+                    return result;
+                }
+
+                // Step A6.3.5: Retrieve and validate the exact Attempt.
+
+                const auto attempt_result = invokeOperation([&]()
+                {
+                    return operation->findAttempt(attempt_id);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING,
+                   std::nullopt,
+                   "Operation::findAttempt() threw while validating CONFIRMED_SUCCESS: ",
+                   std::nullopt);
+
+                if (!attempt_result.has_value())
+                {
+                    return result;
+                }
+
+                if (!attempt_result->has_value())
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "CONFIRMED_SUCCESS references an AttemptId absent from the Operation.");
+
+                    return result;
+                }
+
+                const ExecutionAttemptSnapshot& candidate_attempt = **attempt_result;
+
+                if (candidate_attempt.operation_id != operation_id ||
+                    candidate_attempt.attempt_id != attempt_id ||
+                    candidate_attempt.attempt_number == 0)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        candidate_attempt.status,
+                        "CONFIRMED_SUCCESS Attempt identity or attempt number is invalid.",
+                        candidate_attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // Step A6.3.6: Determine which reconciliation path applies.
+
+                const bool execution_candidate =
+                    (candidate_attempt.status == ExecutionStatus::PENDING ||
+                     candidate_attempt.status == ExecutionStatus::UNKNOWN) &&
+                    !candidate_attempt.verification_outcome.has_value();
+
+                const bool verification_candidate =
+                    candidate_attempt.status == ExecutionStatus::SUCCEEDED &&
+                    candidate_attempt.verification_outcome.has_value() &&
+                    (*candidate_attempt.verification_outcome ==
+                         verification::VerificationOutcome::UNABLE_TO_VERIFY ||
+                     *candidate_attempt.verification_outcome ==
+                         verification::VerificationOutcome::ERROR);
+
+                if (!execution_candidate && !verification_candidate)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        candidate_attempt.status,
+                        "CONFIRMED_SUCCESS does not match a valid execution or verification reconciliation candidate.",
+                        candidate_attempt.verification_outcome);
+
+                    return result;
+                }
+
+                const std::uint32_t attempt_number = candidate_attempt.attempt_number;
+
+                const std::optional<verification::VerificationOutcome>previous_verification_outcome = candidate_attempt.verification_outcome;
+
+                // Step A6.3.7: For an execution candidate, retain SUCCEEDED.
+                //
+                // A verification candidate is already SUCCEEDED. Its
+                // execution status must not be modified.
+
+                if (execution_candidate)
+                {
+                    AttemptStatusUpdateAuthorization attempt_authorization{
+                        operation_id,
+                        attempt_id,
+                        candidate_attempt.status,
+                        ExecutionStatus::SUCCEEDED
+                    };
+
+                    const auto attempt_update_result = invokeOperation([&]()
+                    {
+                        return operation->tryUpdateAttemptStatus(
+                            attempt_authorization);
+                    }, operation_id, attempt_id,
+                       CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                       LifecycleState::RECONCILING,
+                       candidate_attempt.status,
+                       "Operation::tryUpdateAttemptStatus() threw while retaining reconciliation-confirmed success: ",
+                       std::nullopt);
+
+                    if (!attempt_update_result.has_value())
+                    {
+                        return result;
+                    }
+
+                    if (*attempt_update_result != AttemptUpdateResult::UPDATED)
+                    {
+                        recordCoordinationFailure(
+                            operation_id,
+                            attempt_id,
+                            CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                            LifecycleState::RECONCILING,
+                            candidate_attempt.status,
+                            "Runtime could not update the reconciled execution attempt to SUCCEEDED.");
+
+                        return result;
+                    }
+                }
+
+                // Step A6.3.8: Validate the retained SUCCEEDED status.
+
+                const auto updated_attempt_result = invokeOperation([&]()
+                {
+                    return operation->findAttempt(attempt_id);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING,
+                   ExecutionStatus::SUCCEEDED,
+                   "Operation::findAttempt() threw while validating reconciliation-confirmed success: ",
+                   previous_verification_outcome);
+
+                if (!updated_attempt_result.has_value())
+                {
+                    return result;
+                }
+
+                if (!updated_attempt_result->has_value())
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Attempt disappeared after reconciliation-confirmed success was processed.",
+                        previous_verification_outcome);
+
+                    return result;
+                }
+
+                const ExecutionAttemptSnapshot& updated_attempt = **updated_attempt_result;
+
+                if (updated_attempt.operation_id != operation_id ||
+                    updated_attempt.attempt_id != attempt_id ||
+                    updated_attempt.attempt_number != attempt_number ||
+                    updated_attempt.status != ExecutionStatus::SUCCEEDED ||
+                    updated_attempt.verification_outcome != previous_verification_outcome)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        updated_attempt.status,
+                        "Reconciliation-confirmed success failed its Attempt postcondition validation.",
+                        updated_attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // Step A6.3.9: Transition RECONCILING -> VERIFYING.
+
+                LifecycleAuthorization verifying_authorization{
+                    operation_id,
+                    LifecycleState::RECONCILING,
+                    LifecycleState::VERIFYING
+                };
+
+                const auto lifecycle_update_result = invokeOperation([&]()
+                {
+                    return operation->tryTransitionLifecycleState(
+                        verifying_authorization);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING,
+                   ExecutionStatus::SUCCEEDED,
+                   "Operation::tryTransitionLifecycleState() threw while entering VERIFYING after reconciliation: ",
+                   previous_verification_outcome);
+
+                if (!lifecycle_update_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*lifecycle_update_result != LifecycleTransitionResult::TRANSITIONED)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        ExecutionStatus::SUCCEEDED,
+                        "Operation failed to transition from RECONCILING to VERIFYING after confirmed success.",
+                        previous_verification_outcome);
+
+                    return result;
+                }
+
+                // Step A6.3.10: Validate the VERIFYING lifecycle postcondition.
+
+                const auto resulting_lifecycle_result = invokeOperation([&]()
+                {
+                    return operation->getLifecycleState();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::VERIFYING,
+                   ExecutionStatus::SUCCEEDED,
+                   "Operation::getLifecycleState() threw while validating VERIFYING after reconciliation: ",
+                   previous_verification_outcome);
+
+                if (!resulting_lifecycle_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*resulting_lifecycle_result != LifecycleState::VERIFYING)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::VERIFYING,
+                        ExecutionStatus::SUCCEEDED,
+                        "Lifecycle postcondition failed: Operation did not retain VERIFYING after reconciliation.",
+                        previous_verification_outcome);
+
+                    return result;
+                }
+
+                // Step A6.3.11: Invoke the shared verification processor.
+                //
+                // For execution candidates, the previous verification
+                // outcome is empty.
+                //
+                // For verification candidates, the existing
+                // UNABLE_TO_VERIFY or ERROR value is the expected
+                // previous value for the verifier update.
+
+                const auto verification_outcome =
+                    processConfirmedSuccessVerification(
+                        operation,
+                        operation_id,
+                        attempt_id,
+                        attempt_number,
+                        confirmed_execution_result,
+                        previous_verification_outcome);
+
+                if (!verification_outcome.has_value())
+                {
+                    return result;
+                }
+
+                // Step A6.3.12: Retire the reconciliation target only
+                // when verification has definitively completed.
+                //
+                // UNABLE_TO_VERIFY and ERROR retain their target inside
+                // the shared verification processor. MISMATCH is handled
+                // by A6.5.
+
+                if (*verification_outcome == verification::VerificationOutcome::MISMATCH)
+                {
+                     if (!processMismatchRecovery(
+                                       operation,
+                                       operation_id,
+                                       attempt_id,
+                                       attempt_number,
+                                       true))
+                     {
+                       return result;
+                     }
+                }
+
+                if (*verification_outcome == verification::VerificationOutcome::MATCH)
+                {
+                    const auto processing_record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+                    if (processing_record_iterator == operation_processing_records_.end() ||
+                        !processing_record_iterator->second.reconciliation_attempt_id.has_value() ||
+                        *processing_record_iterator->second.reconciliation_attempt_id != attempt_id)
+                    {
+                        recordCoordinationFailure(
+                            operation_id,
+                            attempt_id,
+                            CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                            LifecycleState::COMPLETED,
+                            ExecutionStatus::SUCCEEDED,
+                            "Completed reconciliation target could not be validated in the Operation processing records.",
+                            verification::VerificationOutcome::MATCH);
+
+                        return result;
+                    }
+
+                    processing_record_iterator->second.reconciliation_attempt_id.reset();
+                }
+
+                break;
+            }
+
+
+            case recovery::ReconciliationDisposition::CONFIRMED_FAILURE:
+            {
+               const OperationId& operation_id = retained_reconciliation.operation_id;
+               const AttemptId& attempt_id = retained_reconciliation.attempt_id;
+
+               // Step A6.4.1: Retrieve the registered Operation.
+
+               Operation* operation = nullptr;
+
+               try
+               {
+                  operation = operation_registry_.findOperation(operation_id);
+               }
+               catch (const std::exception& exception)
+               {
+                     recordCoordinationFailure(
+                            operation_id,
+                            attempt_id,
+                            CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                            LifecycleState::RECONCILING,
+                            std::nullopt,
+                            std::string("OperationRegistry lookup failed while processing CONFIRMED_FAILURE: ") +
+                            exception.what());
+
+                     return result;
+              }
+              catch (...)
+              {
+                     recordCoordinationFailure(
+                            operation_id,
+                            attempt_id,
+                            CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                            LifecycleState::RECONCILING,
+                            std::nullopt,
+                            "OperationRegistry lookup threw an unknown exception while processing CONFIRMED_FAILURE.");
+
+                     return result;
+              }
+
+              if (operation == nullptr)
+              {
+                      recordCoordinationFailure(
+                            operation_id,
+                            attempt_id,
+                            CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                            LifecycleState::RECONCILING,
+                            std::nullopt,
+                            "CONFIRMED_FAILURE references an Operation that is no longer registered.");
+
+                      return result;
+             }
+
+            // Step A6.4.2: Validate Operation identity and lifecycle.
+
+            const auto operation_identity = invokeOperation([&]()
+            {
+                     return operation->getOperationId();
+            }, operation_id, attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECONCILING,
+                             std::nullopt,
+                             "Operation identity lookup failed while processing CONFIRMED_FAILURE: ",
+                             std::nullopt);
+
+            if (!operation_identity.has_value())
+            {
+                     return result;
+            }
+
+            if (*operation_identity != operation_id)
+            {
+                     recordCoordinationFailure(
+                              operation_id,
+                              attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::RECONCILING,
+                              std::nullopt,
+                              "CONFIRMED_FAILURE Operation identity does not match the registered Operation.");
+
+                     return result;
+            }
+
+            const auto lifecycle = invokeOperation([&]()
+            {
+                     return operation->getLifecycleState();
+            }, operation_id, attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::RECONCILING,
+                              std::nullopt,
+                              "Operation lifecycle lookup failed while processing CONFIRMED_FAILURE: ",
+                              std::nullopt);
+
+            if (!lifecycle.has_value())
+            {
+                    return result;
+            }
+
+            if (*lifecycle != LifecycleState::RECONCILING)
+            {
+                    recordCoordinationFailure(
+                                operation_id,
+                                attempt_id,
+                                CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                LifecycleState::RECONCILING,
+                                std::nullopt,
+                                "CONFIRMED_FAILURE requires the Operation to be in RECONCILING.");
+
+                    return result;
+            }
+
+           // Step A6.4.3: Retrieve and validate the exact Attempt.
+
+           const auto attempt_result = invokeOperation([&]()
+           {
+                    return operation->findAttempt(attempt_id);
+           }, operation_id, attempt_id,
+                                CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                LifecycleState::RECONCILING,
+                                std::nullopt,
+                                "Operation::findAttempt() failed while processing CONFIRMED_FAILURE: ",
+                                std::nullopt);
+
+           if (!attempt_result.has_value())
+           {
+                    return result;
+           }
+
+           if (!attempt_result->has_value())
+           {
+                     recordCoordinationFailure(
+                                 operation_id,
+                                 attempt_id,
+                                 CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                 LifecycleState::RECONCILING,
+                                 std::nullopt,
+                                 "CONFIRMED_FAILURE references an AttemptId absent from the Operation.");
+
+                    return result;
+            }
+
+            const ExecutionAttemptSnapshot& candidate_attempt = **attempt_result;
+
+             if (candidate_attempt.operation_id != operation_id || candidate_attempt.attempt_id != attempt_id || candidate_attempt.attempt_number == 0)
+             {
+                    recordCoordinationFailure(
+                                 operation_id,
+                                 attempt_id,
+                                 CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                 LifecycleState::RECONCILING,
+                                 candidate_attempt.status,
+                                 "CONFIRMED_FAILURE Attempt identity or attempt number is invalid.",
+                                 candidate_attempt.verification_outcome);
+
+                    return result;
+              }
+
+             // Step A6.4.4: Classify the reconciliation candidate.
+
+             const bool execution_candidate = (candidate_attempt.status == ExecutionStatus::PENDING || candidate_attempt.status == ExecutionStatus::UNKNOWN) &&
+             !candidate_attempt.verification_outcome.has_value();
+
+             const bool verification_candidate = candidate_attempt.status == ExecutionStatus::SUCCEEDED && candidate_attempt.verification_outcome.has_value() &&
+             (*candidate_attempt.verification_outcome == verification::VerificationOutcome::UNABLE_TO_VERIFY || *candidate_attempt.verification_outcome ==
+             verification::VerificationOutcome::ERROR);
+
+             // A confirmed execution failure contradicts an already-confirmed
+             // execution success. Never downgrade SUCCEEDED to FAILED.
+
+             if (verification_candidate)
+             {
+                    recordCoordinationFailure(
+                                   operation_id,
+                                   attempt_id,
+                                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                   LifecycleState::RECONCILING,
+                                   ExecutionStatus::SUCCEEDED,
+                                   "CONFIRMED_FAILURE contradicts an Attempt whose execution status is already SUCCEEDED. "
+                                   "The existing execution and verification outcomes have been preserved.",
+                                   candidate_attempt.verification_outcome);
+
+                     return result;
+              }
+
+              if (!execution_candidate)
+              {
+                     recordCoordinationFailure(
+                                    operation_id,
+                                    attempt_id,
+                                    CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                    LifecycleState::RECONCILING,
+                                    candidate_attempt.status,
+                                    "CONFIRMED_FAILURE does not match a valid execution reconciliation candidate.",
+                                    candidate_attempt.verification_outcome);
+
+                      return result;
+              }
+
+              // Validate the retained reconciliation target before mutating state.
+
+              const auto processing_record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+              if (processing_record_iterator == operation_processing_records_.end() || !processing_record_iterator->second.reconciliation_attempt_id.has_value() ||
+              *processing_record_iterator->second.reconciliation_attempt_id != attempt_id)
+              {
+                        recordCoordinationFailure(
+                                     operation_id,
+                                     attempt_id,
+                                     CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                     LifecycleState::RECONCILING,
+                                     candidate_attempt.status,
+                                     "CONFIRMED_FAILURE could not validate the exact retained reconciliation target.");
+
+                      return result;
+              }
+
+              const std::uint32_t attempt_number = candidate_attempt.attempt_number;
+
+              // Step A6.4.5: Retain the confirmed execution failure.
+
+              AttemptStatusUpdateAuthorization attempt_authorization{operation_id, attempt_id, candidate_attempt.status, ExecutionStatus::FAILED};
+
+              const auto attempt_update = invokeOperation([&]()
+              {
+                      return operation->tryUpdateAttemptStatus(attempt_authorization);
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECONCILING,
+                 candidate_attempt.status, "Attempt status update threw while retaining CONFIRMED_FAILURE: ", std::nullopt);
+
+              if (!attempt_update.has_value())
+              {
+                       return result;
+              }
+
+              if (*attempt_update != AttemptUpdateResult::UPDATED)
+              {
+                       recordCoordinationFailure(
+                                        operation_id,
+                                        attempt_id,
+                                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                        LifecycleState::RECONCILING,
+                                        candidate_attempt.status,
+                                        "Runtime could not update the reconciled execution Attempt to FAILED.");
+
+                       return result;
+              }
+
+              // Validate the execution-status update before proceeding.
+
+              const auto failed_attempt_snapshot = invokeOperation([&]()
+              {
+                       return operation->findAttempt(attempt_id);
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECONCILING, ExecutionStatus::FAILED,
+                 "Attempt lookup threw after retaining CONFIRMED_FAILURE: ", std::nullopt);
+
+              if (!failed_attempt_snapshot.has_value())
+              {
+                       return result;
+              }
+
+              if (!failed_attempt_snapshot->has_value() || (*failed_attempt_snapshot)->operation_id != operation_id ||
+                 (*failed_attempt_snapshot)->attempt_id != attempt_id || (*failed_attempt_snapshot)->attempt_number != attempt_number ||
+                 (*failed_attempt_snapshot)->status != ExecutionStatus::FAILED || (*failed_attempt_snapshot)->verification_outcome.has_value())
+              {
+                     recordCoordinationFailure(
+                                          operation_id,
+                                          attempt_id,
+                                          CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                          LifecycleState::RECONCILING,
+                                          ExecutionStatus::FAILED,
+                                          "Attempt postcondition failed after retaining CONFIRMED_FAILURE.");
+
+                       return result;
+              }
+
+             // Step A6.4.6: Mark verification as NOT_APPLICABLE.
+             //
+             // Execution was confirmed unsuccessful; therefore the expected
+             // outcome must not be treated as a verification mismatch.
+
+             VerificationStatusUpdateAuthorization verification_authorization{
+                                            operation_id,
+                                            attempt_id,
+                                            std::nullopt,
+                                            verification::VerificationOutcome::NOT_APPLICABLE};
+
+              const auto verification_update = invokeOperation([&]()
+              {
+                     return operation->tryUpdateVerificationOutcome(verification_authorization);
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECONCILING, ExecutionStatus::FAILED,
+                 "Verification outcome update threw while processing CONFIRMED_FAILURE: ", std::nullopt);
+
+              if (!verification_update.has_value())
+              {
+                     return result;
+              }
+
+              if (*verification_update != VerificationOutcomeUpdateResult::UPDATED)
+              {
+                     recordCoordinationFailure(
+                              operation_id,
+                              attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::RECONCILING,
+                              ExecutionStatus::FAILED,
+                              "Runtime could not set the failed Attempt verification outcome to NOT_APPLICABLE.");
+
+                     return result;
+              }
+
+              // Validate both retained Attempt outcomes.
+
+              const auto finalized_attempt_snapshot = invokeOperation([&]()
+              {
+                    return operation->findAttempt(attempt_id);
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECONCILING, ExecutionStatus::FAILED,
+                 "Attempt lookup threw after retaining NOT_APPLICABLE: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+              if (!finalized_attempt_snapshot.has_value())
+              {
+                    return result;
+              }
+
+              if (!finalized_attempt_snapshot->has_value() || (*finalized_attempt_snapshot)->operation_id != operation_id ||
+                 (*finalized_attempt_snapshot)->attempt_id != attempt_id || (*finalized_attempt_snapshot)->attempt_number != attempt_number ||
+                 (*finalized_attempt_snapshot)->status != ExecutionStatus::FAILED || !(*finalized_attempt_snapshot)->verification_outcome.has_value() ||
+                 *(*finalized_attempt_snapshot)->verification_outcome != verification::VerificationOutcome::NOT_APPLICABLE)
+              {
+                    recordCoordinationFailure(
+                             operation_id,
+                             attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECONCILING,
+                             ExecutionStatus::FAILED,
+                             "Attempt postcondition failed after retaining FAILED and NOT_APPLICABLE.",
+                             verification::VerificationOutcome::NOT_APPLICABLE);
+
+                     return result;
+              }
+
+             // Step A6.4.7: Transition RECONCILING -> RECOVERING.
+
+             LifecycleAuthorization recovering_authorization{
+                             operation_id,
+                             LifecycleState::RECONCILING,
+                             LifecycleState::RECOVERING};
+
+              const auto recovering_transition = invokeOperation([&]()
+              {
+                     return operation->tryTransitionLifecycleState(recovering_authorization);
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECONCILING, ExecutionStatus::FAILED,
+                 "Lifecycle transition to RECOVERING threw: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+              if (!recovering_transition.has_value())
+              {
+                     return result;
+              }
+
+              if (*recovering_transition != LifecycleTransitionResult::TRANSITIONED)
+              {
+                     recordCoordinationFailure(
+                             operation_id,
+                             attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECONCILING,
+                             ExecutionStatus::FAILED,
+                             "Runtime could not transition the Operation from RECONCILING to RECOVERING.",
+                             verification::VerificationOutcome::NOT_APPLICABLE);
+
+                      return result;
+               }
+
+               const auto recovering_state = invokeOperation([&]()
+               {
+                       return operation->getLifecycleState();
+               }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+                  "Lifecycle lookup threw after transition to RECOVERING: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+               if (!recovering_state.has_value())
+               {
+                        return result;
+               }
+
+              if (*recovering_state != LifecycleState::RECOVERING)
+              {
+                        recordCoordinationFailure(
+                                 operation_id,
+                                 attempt_id,
+                                 CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                                 LifecycleState::RECOVERING,
+                                 ExecutionStatus::FAILED,
+                                 "Lifecycle postcondition failed: Operation did not retain RECOVERING.",
+                                 verification::VerificationOutcome::NOT_APPLICABLE);
+
+                        return result;
+              }
+
+              // Step A6.4.8: Evaluate the confirmed failure through Recovery Policy.
+              //
+              // Retry safety is NOT_ESTABLISHED because the current ActionIntent
+              // and ValidatedAction models provide no retry-safety evidence.
+
+              const auto attempts_used = invokeOperation([&]()
+              {
+                      return operation->getAttemptCount();
+              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+                 "Attempt count lookup threw while evaluating Recovery Policy: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+              if (!attempts_used.has_value())
+              {
+                       return result;
+              }
+
+              if (*attempts_used == 0 || *attempts_used != static_cast<std::size_t>(attempt_number))
+              {
+                       recordCoordinationFailure(
+                               operation_id,
+                               attempt_id,
+                               CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                               LifecycleState::RECOVERING,
+                               ExecutionStatus::FAILED,
+                               "Operation attempt count is inconsistent with the confirmed failed Attempt.",
+                               verification::VerificationOutcome::NOT_APPLICABLE);
+
+                      return result;
+              }
+
+               std::optional<recovery::RecoveryDecision> recovery_decision;
+
+               try
+               {
+                      const recovery::RecoveryDecisionContext recovery_context{
+                            recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
+                            recovery::RetrySafety::NOT_ESTABLISHED,
+                            static_cast<std::uint32_t>(*attempts_used) };
+
+                      recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
+                }
+                catch (const std::exception& exception)
+                {
+                      recordCoordinationFailure(
+                             operation_id,
+                             attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECOVERING,
+                             ExecutionStatus::FAILED,
+                             std::string("RecoveryPolicy::evaluate() threw: ") + exception.what(),
+                             verification::VerificationOutcome::NOT_APPLICABLE);
+
+                     return result;
+                }
+                catch (...)
+                {
+                     recordCoordinationFailure(
+                             operation_id,
+                             attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECOVERING,
+                             ExecutionStatus::FAILED,
+                             "RecoveryPolicy::evaluate() threw an unknown exception.",
+                             verification::VerificationOutcome::NOT_APPLICABLE);
+
+                      return result;
+               }
+
+              if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+              {
+                      recordCoordinationFailure(
+                              operation_id,
+                              attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::RECOVERING,
+                              ExecutionStatus::FAILED,
+                              "Recovery Policy did not reject retry despite retry safety being NOT_ESTABLISHED.",
+                              verification::VerificationOutcome::NOT_APPLICABLE);
+
+                      return result;
+              }
+
+             // Step A6.4.9: Retry is rejected. Finalize the Operation as FAILED.
+             //
+             // No new Attempt is created. The existing logical Operation and
+             // its confirmed failed Attempt remain available for inspection.
+
+             LifecycleAuthorization failed_authorization{
+                             operation_id,
+                             LifecycleState::RECOVERING,
+                             LifecycleState::FAILED,
+                             OperationFailureKind::RECOVERY_NOT_PERMITTED,
+                             "Recovery Policy rejected retry after confirmed execution failure."};
+
+             const auto failed_transition = invokeOperation([&]()
+            {
+                    return operation->tryTransitionLifecycleState(failed_authorization);
+            }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+               "Lifecycle transition to FAILED threw: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+            if (!failed_transition.has_value())
+            {
+                    return result;
+            }
+
+            if (*failed_transition != LifecycleTransitionResult::TRANSITIONED)
+            {
+                    recordCoordinationFailure(
+                           operation_id,
+                           attempt_id,
+                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                           LifecycleState::RECOVERING,
+                           ExecutionStatus::FAILED,
+                           "Runtime could not transition the Operation from RECOVERING to FAILED.",
+                           verification::VerificationOutcome::NOT_APPLICABLE);
+
+                     return result;
+            }
+
+           // Validate the terminal lifecycle and retained failure context.
+
+           const auto terminal_snapshot = invokeOperation([&]()
+           {
+                    return operation->createSnapshot();
+           }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::FAILED, ExecutionStatus::FAILED,
+               "Operation snapshot lookup threw after terminal failure: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+           if (!terminal_snapshot.has_value())
+           {
+                 return result;
+           }
+
+           if (terminal_snapshot->lifecycle_state != LifecycleState::FAILED || !terminal_snapshot->failure_kind.has_value() ||
+               *terminal_snapshot->failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED || !terminal_snapshot->failure_detail.has_value() ||
+               terminal_snapshot->failure_detail->empty())
+           {
+                 recordCoordinationFailure(
+                           operation_id,
+                           attempt_id,
+                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                           LifecycleState::FAILED,
+                           ExecutionStatus::FAILED,
+                           "Terminal Operation postcondition failed after Recovery Policy rejected retry.",
+                           verification::VerificationOutcome::NOT_APPLICABLE);
+
+                 return result;
+            }
+
+            // Step A6.4.10: Retire the exact reconciliation target.
+            // The Operation is terminal; its processing record is retained
+            // for the later terminal-record cleanup path.
+
+            const auto final_record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+             if (final_record_iterator == operation_processing_records_.end() || !final_record_iterator->second.reconciliation_attempt_id.has_value() ||
+                 *final_record_iterator->second.reconciliation_attempt_id != attempt_id)
+             {
+                    recordCoordinationFailure(
+                              operation_id,
+                              attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::FAILED,
+                              ExecutionStatus::FAILED,
+                              "Terminal failed Operation could not retire its exact reconciliation target.",
+                               verification::VerificationOutcome::NOT_APPLICABLE);
+
+                    return result;
+              }
+
+              final_record_iterator->second.reconciliation_attempt_id.reset();
+
+               break;
+           }
+
+            case recovery::ReconciliationDisposition::PENDING:
+            case recovery::ReconciliationDisposition::UNKNOWN:
+            case recovery::ReconciliationDisposition::NO_RECORDED_RESULT:
+            case recovery::ReconciliationDisposition::QUERY_ERROR:
+            {
+                // Nonterminal. Preserve the existing Operation and
+                // Attempt state. A later advancement may query again
+                // while the configured limits permit it.
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::QUERY_LIMIT_EXHAUSTED:
+            case recovery::ReconciliationDisposition::PROCESSING_DURATION_EXHAUSTED:
+            {
+                const OperationId& operation_id = retained_reconciliation.operation_id;
+                const AttemptId& attempt_id = retained_reconciliation.attempt_id;
+
+                // A7.1.1: Validate the retained processing record and exact target.
+
+                const auto processing_record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+                if (processing_record_iterator == operation_processing_records_.end() ||
+                    !processing_record_iterator->second.reconciliation_attempt_id.has_value() ||
+                    *processing_record_iterator->second.reconciliation_attempt_id != attempt_id ||
+                    processing_record_iterator->second.automatic_reconciliation_exhausted)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Exhaustion handling could not validate the active processing record and exact reconciliation target.");
+
+                    return result;
+                }
+
+                // A7.1.2: Retrieve the registered Operation.
+
+                Operation* operation = nullptr;
+
+                try
+                {
+                    operation = operation_registry_.findOperation(operation_id);
+                }
+                catch (const std::exception& exception)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        std::string("OperationRegistry lookup failed during exhaustion handling: ") +
+                            exception.what());
+
+                    return result;
+                }
+                catch (...)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "OperationRegistry lookup threw an unknown exception during exhaustion handling.");
+
+                    return result;
+                }
+
+                if (operation == nullptr)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Exhaustion handling references an Operation that is no longer registered.");
+
+                    return result;
+                }
+
+                // A7.1.3: Validate Operation identity and lifecycle.
+
+                const auto operation_identity_result = invokeOperation([&]()
+                {
+                    return operation->getOperationId();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING, std::nullopt,
+                   "Operation identity lookup failed during exhaustion handling: ",
+                   std::nullopt);
+
+                if (!operation_identity_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*operation_identity_result != operation_id)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Exhaustion handling found an Operation identity mismatch.");
+
+                    return result;
+                }
+
+                const auto lifecycle_result = invokeOperation([&]()
+                {
+                    return operation->getLifecycleState();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING, std::nullopt,
+                   "Operation lifecycle lookup failed during exhaustion handling: ",
+                   std::nullopt);
+
+                if (!lifecycle_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*lifecycle_result != LifecycleState::RECONCILING)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Exhaustion handling requires the Operation to remain in RECONCILING.");
+
+                    return result;
+                }
+
+                // A7.1.4: Retrieve and classify the exact Attempt.
+
+                const auto attempt_result = invokeOperation([&]()
+                {
+                    return operation->findAttempt(attempt_id);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING, std::nullopt,
+                   "Attempt lookup failed during exhaustion handling: ",
+                   std::nullopt);
+
+                if (!attempt_result.has_value())
+                {
+                    return result;
+                }
+
+                if (!attempt_result->has_value())
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        std::nullopt,
+                        "Exhaustion handling could not find the exact retained Attempt.");
+
+                    return result;
+                }
+
+                const ExecutionAttemptSnapshot& attempt = **attempt_result;
+
+                if (attempt.operation_id != operation_id || attempt.attempt_id != attempt_id || attempt.attempt_number == 0)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        attempt.status,
+                        "Exhaustion handling found an invalid Attempt identity or attempt number.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                const bool unresolved_execution = (attempt.status == ExecutionStatus::PENDING ||
+                     attempt.status == ExecutionStatus::UNKNOWN) && !attempt.verification_outcome.has_value();
+
+                const bool unresolved_verification = attempt.status == ExecutionStatus::SUCCEEDED && attempt.verification_outcome.has_value() &&
+                           (*attempt.verification_outcome == verification::VerificationOutcome::UNABLE_TO_VERIFY || *attempt.verification_outcome ==
+                            verification::VerificationOutcome::ERROR);
+
+                if (!unresolved_execution && !unresolved_verification)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        attempt.status,
+                        "Exhaustion was reported for an Attempt that is not in a valid unresolved execution or verification state.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // Confirm that the retained Attempt is the Operation's latest Attempt.
+
+                const auto attempt_count_result = invokeOperation([&]()
+                {
+                    return operation->getAttemptCount();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING, attempt.status,
+                   "Operation attempt-count lookup failed during exhaustion handling: ",
+                   attempt.verification_outcome);
+
+                if (!attempt_count_result.has_value())
+                {
+                    return result;
+                }
+
+                if (*attempt_count_result == 0 || *attempt_count_result != static_cast<std::size_t>(attempt.attempt_number))
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        attempt.status,
+                        "The reconciliation target is not the Operation's latest Attempt.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // A7.1.5: Activate or retain the unresolved-operation hold.
+                //
+                // PENDING did not require this hold while bounded
+                // reconciliation was available. Once the limits are
+                // exhausted, the Operation becomes unresolved.
+                //
+                // UNKNOWN already activated the hold. Re-activation
+                // preserves the existing Runtime-owned restriction.
+
+                activateUnresolvedOperationHold(operation_id, attempt_id);
+
+                // A7.1.6: Transition RECONCILING -> UNRESOLVED.
+
+                LifecycleAuthorization unresolved_authorization{
+                    operation_id,
+                    LifecycleState::RECONCILING,
+                    LifecycleState::UNRESOLVED
+                };
+
+                const auto unresolved_transition = invokeOperation([&]()
+                {
+                    return operation->tryTransitionLifecycleState(unresolved_authorization);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::RECONCILING, attempt.status,
+                   "Operation lifecycle transition to UNRESOLVED failed: ",
+                   attempt.verification_outcome);
+
+                if (!unresolved_transition.has_value())
+                {
+                    return result;
+                }
+
+                if (*unresolved_transition != LifecycleTransitionResult::TRANSITIONED)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::RECONCILING,
+                        attempt.status,
+                        "Operation could not transition from RECONCILING to UNRESOLVED.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // A7.1.7: Validate the lifecycle postcondition.
+
+                const auto resulting_lifecycle = invokeOperation([&]()
+                {
+                    return operation->getLifecycleState();
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::UNRESOLVED, attempt.status,
+                   "Operation lifecycle postcondition lookup failed after entering UNRESOLVED: ",
+                   attempt.verification_outcome);
+
+                if (!resulting_lifecycle.has_value())
+                {
+                    return result;
+                }
+
+                if (*resulting_lifecycle != LifecycleState::UNRESOLVED)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::UNRESOLVED,
+                        attempt.status,
+                        "Operation did not retain UNRESOLVED after the lifecycle transition.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // A7.1.8: Validate that the exact Attempt remains unchanged.
+
+                const auto retained_attempt_result = invokeOperation([&]()
+                {
+                    return operation->findAttempt(attempt_id);
+                }, operation_id, attempt_id,
+                   CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                   LifecycleState::UNRESOLVED, attempt.status,
+                   "Attempt postcondition lookup failed after entering UNRESOLVED: ",
+                   attempt.verification_outcome);
+
+                if (!retained_attempt_result.has_value())
+                {
+                    return result;
+                }
+
+                if (!retained_attempt_result->has_value())
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::UNRESOLVED,
+                        attempt.status,
+                        "The exact Attempt disappeared after the Operation entered UNRESOLVED.",
+                        attempt.verification_outcome);
+
+                    return result;
+                }
+
+                const ExecutionAttemptSnapshot& retained_attempt = **retained_attempt_result;
+
+                if (retained_attempt.operation_id != operation_id ||
+                    retained_attempt.attempt_id != attempt_id ||
+                    retained_attempt.attempt_number != attempt.attempt_number ||
+                    retained_attempt.status != attempt.status ||
+                    retained_attempt.verification_outcome != attempt.verification_outcome)
+                {
+                    recordCoordinationFailure(
+                        operation_id,
+                        attempt_id,
+                        CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                        LifecycleState::UNRESOLVED,
+                        retained_attempt.status,
+                        "Attempt state changed unexpectedly while the Operation entered UNRESOLVED.",
+                        retained_attempt.verification_outcome);
+
+                    return result;
+                }
+
+                // A7.1.9: Stop automatic reconciliation but preserve
+                // the exact target and processing record for late resolution.
+                //
+                // Do not reset reconciliation_attempt_id.
+                // Do not erase the processing record.
+                // Do not release the unresolved-operation hold.
+
+                processing_record_iterator->second.automatic_reconciliation_exhausted = true;
+
+                break;
+            }
+
+            case recovery::ReconciliationDisposition::INVALID_RESULT_IDENTITY:
+            case recovery::ReconciliationDisposition::INVALID_CONTEXT:
+            case recovery::ReconciliationDisposition::INVALID_EXECUTION_RESULT:
+            case recovery::ReconciliationDisposition::CONFIGURATION_ERROR:
+            {
+                recordCoordinationFailure(
+                    retained_reconciliation.operation_id,
+                    retained_reconciliation.attempt_id,
+                    CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                    LifecycleState::RECONCILING,
+                    std::nullopt,
+                    "ReconciliationCoordinator reported an invalid identity, context, execution result, or configuration condition."
+                    " Runtime cannot safely process this result.");
+
+                return result;
+            }
+
+            default:
+            {
+                recordCoordinationFailure(
+                    retained_reconciliation.operation_id,
+                    retained_reconciliation.attempt_id,
+                    CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                    LifecycleState::RECONCILING,
+                    std::nullopt,
+                    "Runtime encountered an unrecognized reconciliation disposition.");
+
+                return result;
+            }
+        }
+    }
+
+
     // Step 6: Process confirmed barriers in deterministic order.
     //
     // Each confirmed barrier is a one-time handoff.
@@ -4579,469 +7104,41 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         // Step 6.17: Verify confirmed execution success.
         //
-        // Execution success is not equivalent to expected-outcome
-        // success. The EnvironmentVerifier evaluates the evidence.
+        // Use the shared verification processor for both normal
+        // execution and reconciliation-confirmed execution success.
 
         if (retained_execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_SUCCESS)
         {
-            // Confirm the lifecycle precondition before verification.
-
-            const auto verification_lifecycle_state_result = invokeOperation([&]()
-            {
-               return operation->getLifecycleState();
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::getLifecycleState() threw while validating the verification precondition: ",
-               std::nullopt);
-
-            if (!verification_lifecycle_state_result.has_value())
-            {
-                return result;
-            }
-
-            if (*verification_lifecycle_state_result != LifecycleState::VERIFYING)
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
-                    LifecycleState::VERIFYING,
-                    ExecutionStatus::SUCCEEDED,
-                    "Verification precondition failed: Operation was not in VERIFYING before verification processing.");
-
-                return result;
-            }
-
-            // Retrieve the Operation-owned validated expected outcome.
-
-            const auto expected_outcome_result = invokeOperation([&]()
-            {
-               return operation->getValidatedExpectedOutcome();
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::getValidatedExpectedOutcome() threw while preparing verification: ",
-               std::nullopt);
-
-            if (!expected_outcome_result.has_value())
-            {
-                return result;
-            }
-
-            // invokeOperation copies the shared_ptr into its result.
-            const auto expected_outcome = *expected_outcome_result;
-
-            if (!expected_outcome)
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_PRECONDITION_VALIDATION,
-                    LifecycleState::VERIFYING,
-                    ExecutionStatus::SUCCEEDED,
-                    "Verification precondition failed: Operation has no validated expected outcome.");
-
-                return result;
-            }
-
-            // EnvironmentVerifier evaluates evidence only.
-            // Its exceptions remain verification ERROR outcomes.
-            // They do not change the confirmed execution status.
-
-            auto verification_result = [&]() -> verification::VerificationResult
-            {
-                try
-                {
-                    return environment_integration_->verifier().verify(
-                        retained_execution_result.operationId(),
-                        retained_execution_result.attemptId(),
-                        *expected_outcome,
-                        retained_execution_result.evidence());
-                }
-                catch (...)
-                {
-                    return verification::VerificationResult{
-                        retained_execution_result.operationId(),
-                        retained_execution_result.attemptId(),
-                        verification::VerificationOutcome::ERROR
-                    };
-                }
-            }();
-
-            // Validate the verifier's returned identity.
-
-            if (verification_result.operationId() != retained_execution_result.operationId() ||
-                verification_result.attemptId() != retained_execution_result.attemptId())
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-                    LifecycleState::VERIFYING,
-                    ExecutionStatus::SUCCEEDED,
-                    "Verifier identity validation failed: returned VerificationResult belongs to a different Operation or Attempt.");
-
-                return result;
-            }
-
-            // Determine the lifecycle disposition.
-            // Recovery and Reconciliation remain deferred components.
-            // Only MATCH produces a lifecycle transition here.
-
-            LifecycleState requested_verification_state{LifecycleState::VERIFYING};
-            bool requires_lifecycle_transition{false};
-
-            switch (verification_result.outcome())
-            {
-                case verification::VerificationOutcome::MATCH:
-                {
-                    requested_verification_state = LifecycleState::COMPLETED;
-                    requires_lifecycle_transition = true;
-                    break;
-                }
-
-                case verification::VerificationOutcome::MISMATCH:
-                {
-                    break;
-                }
-
-                case verification::VerificationOutcome::UNABLE_TO_VERIFY:
-                {
-                    break;
-                }
-
-                case verification::VerificationOutcome::ERROR:
-                {
-                    break;
-                }
-
-                case verification::VerificationOutcome::NOT_APPLICABLE:
-                {
-                    recordCoordinationFailure(
-                        operation_id,
-                        attempt_id,
-                        CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-                        LifecycleState::VERIFYING,
-                        ExecutionStatus::SUCCEEDED,
-                        "Verifier contract violation: NOT_APPLICABLE was returned for a confirmed successful execution.");
-
-                    return result;
-                }
-
-                default:
-                {
-                    recordCoordinationFailure(
-                        operation_id,
-                        attempt_id,
-                        CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-                        LifecycleState::VERIFYING,
-                        ExecutionStatus::SUCCEEDED,
-                        "Verifier contract violation: an invalid verification outcome was returned.");
-
-                    return result;
-                }
-            }
-
-            // Preserve the verification result before further Operation mutations.
-
-            result.verification_results.push_back(std::move(verification_result));
-
-            const verification::VerificationResult& retained_verification_result = result.verification_results.back();
-
-            // Retrieve the attempt before updating its verification outcome.
-
-            const auto verification_attempt_result = invokeOperation([&]()
-            {
-               return operation->findAttempt(attempt_id);
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::findAttempt() threw while preparing verification-result retention: ",
-               retained_verification_result.outcome());
-
-            if (!verification_attempt_result.has_value())
-            {
-                return result;
-            }
-
-            // The outer optional represents successful method invocation.
-            // The inner optional represents whether the attempt exists.
-
-            if (!verification_attempt_result->has_value())
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
-                    LifecycleState::VERIFYING,
-                    ExecutionStatus::SUCCEEDED,
-                    "Operation could not locate its attempt during verification-result retention.",
-                    retained_verification_result.outcome());
-
-                return result;
-            }
-
-            const ExecutionAttemptSnapshot& verification_attempt = **verification_attempt_result;
-
-            if (verification_attempt.operation_id != operation_id ||
-                verification_attempt.attempt_id != attempt_id ||
-                verification_attempt.attempt_number != attempt_number ||
-                verification_attempt.status != ExecutionStatus::SUCCEEDED)
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
-                    LifecycleState::VERIFYING,
-                    verification_attempt.status,
-                    "Operation returned an inconsistent attempt snapshot during verification-result retention.",
-                    retained_verification_result.outcome());
-
-                return result;
-            }
-
-            // RuntimeController issues the authorization.
-            // Operation validates and consumes it.
-            // ExecutionAttempt owns the retained verification outcome.
-
-            VerificationStatusUpdateAuthorization verification_authorization{
+            const auto verification_outcome = processConfirmedSuccessVerification(
+                operation,
                 operation_id,
                 attempt_id,
-                verification_attempt.verification_outcome,
-                retained_verification_result.outcome()
-            };
+                attempt_number,
+                retained_execution_result,
+                std::nullopt
+            );
 
-            const auto verification_update_result = invokeOperation([&]()
-            {
-                return operation->tryUpdateVerificationOutcome(verification_authorization);
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::tryUpdateVerificationOutcome() threw while retaining the verification result: ",
-               retained_verification_result.outcome());
-
-            if (!verification_update_result.has_value())
+            if (!verification_outcome.has_value())
             {
                 return result;
             }
 
-            if (*verification_update_result != VerificationOutcomeUpdateResult::UPDATED)
+            if (*verification_outcome == verification::VerificationOutcome::MISMATCH)
             {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_UPDATE,
-                    LifecycleState::VERIFYING,
-                    ExecutionStatus::SUCCEEDED,
-                    "Runtime could not retain the verifier's outcome in the execution attempt.",
-                    retained_verification_result.outcome());
-
-                return result;
-            }
-
-            // Verify the retained value through a detached attempt snapshot.
-
-            const auto updated_verification_attempt_result = invokeOperation([&]()
-            {
-                return operation->findAttempt(attempt_id);
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::findAttempt() threw while validating the retained verification outcome: ",
-               retained_verification_result.outcome());
-
-            if (!updated_verification_attempt_result.has_value())
-            {
-                return result;
-            }
-
-            if (!updated_verification_attempt_result->has_value())
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-                    LifecycleState::VERIFYING,
-                    std::nullopt,
-                    "Verification postcondition failed: Attempt was missing after the verification outcome update.",
-                    retained_verification_result.outcome());
-
-                return result;
-            }
-
-            const ExecutionAttemptSnapshot& updated_verification_attempt = **updated_verification_attempt_result;
-
-            if (updated_verification_attempt.operation_id != operation_id ||
-                updated_verification_attempt.attempt_id != attempt_id ||
-                updated_verification_attempt.attempt_number != attempt_number ||
-                updated_verification_attempt.status != ExecutionStatus::SUCCEEDED ||
-                updated_verification_attempt.verification_outcome != retained_verification_result.outcome())
-            {
-                recordCoordinationFailure(
-                    operation_id,
-                    attempt_id,
-                    CoordinationFailureStage::VERIFICATION_OUTCOME_POSTCONDITION_VALIDATION,
-                    LifecycleState::VERIFYING,
-                    updated_verification_attempt.status,
-                    "Verification postcondition failed: Attempt was inconsistent or did not retain the requested verification outcome.",
-                    retained_verification_result.outcome());
-
-                return result;
-            }
-
-            // UNABLE_TO_VERIFY and ERROR require bounded reconciliation.
-            // The execution status remains SUCCEEDED; only the Operation
-            // lifecycle changes to RECONCILING.
-            if (retained_verification_result.outcome() == verification::VerificationOutcome::UNABLE_TO_VERIFY ||
-                retained_verification_result.outcome() == verification::VerificationOutcome::ERROR)
-            {
-               LifecycleAuthorization reconciliation_lifecycle_authorization{
-                     operation_id,
-                     LifecycleState::VERIFYING,
-                     LifecycleState::RECONCILING
-            };
-
-            const auto reconciliation_lifecycle_update = invokeOperation([&]()
-            {
-               return operation->tryTransitionLifecycleState(reconciliation_lifecycle_authorization);
-            }, operation_id, attempt_id,
-               CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-               LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-               "Operation::tryTransitionLifecycleState() threw while entering RECONCILING after verification could not establish the expected outcome: ",
-               retained_verification_result.outcome());
-
-            if (!reconciliation_lifecycle_update.has_value())
-            {
-                return result;
-            }
-
-            if (*reconciliation_lifecycle_update != LifecycleTransitionResult::TRANSITIONED)
-            {
-                recordCoordinationFailure(
-                        operation_id,
-                        attempt_id,
-                        CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                        LifecycleState::VERIFYING,
-                        ExecutionStatus::SUCCEEDED,
-                        "Operation lifecycle transition from VERIFYING to RECONCILING failed after verification returned UNABLE_TO_VERIFY or ERROR.",
-                        retained_verification_result.outcome());
-
-               return result;
-           }
-
-           const auto reconciliation_lifecycle_state = invokeOperation([&]()
-           {
-               return operation->getLifecycleState();
-           }, operation_id, attempt_id,
-              CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-              LifecycleState::RECONCILING, ExecutionStatus::SUCCEEDED,
-              "Operation::getLifecycleState() threw while validating the verification-reconciliation lifecycle postcondition: ",
-              retained_verification_result.outcome());
-
-           if (!reconciliation_lifecycle_state.has_value())
-           {
-               return result;
-           }
-
-           if (*reconciliation_lifecycle_state != LifecycleState::RECONCILING)
-           {
-               recordCoordinationFailure(
-                      operation_id,
-                      attempt_id,
-                      CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                      LifecycleState::RECONCILING,
-                      ExecutionStatus::SUCCEEDED,
-                     "Verification-reconciliation postcondition failed: Operation did not retain RECONCILING.",
-                      retained_verification_result.outcome());
-
-              return result;
-           }
-
-           if (!retainReconciliationTarget(
-                     operation_id,
-                     attempt_id,
-                     LifecycleState::RECONCILING,
-                     ExecutionStatus::SUCCEEDED,
-                     retained_verification_result.outcome()))
-           {
-              return result;
-           }
-       }
-
-           // Only MATCH authorizes VERIFYING -> COMPLETED.
-
-            if (requires_lifecycle_transition)
-            {
-                LifecycleAuthorization verification_lifecycle_authorization{
-                    operation_id,
-                    LifecycleState::VERIFYING,
-                    requested_verification_state
-                };
-
-                const auto verification_transition_result = invokeOperation([&]()
-                {
-                    return operation->tryTransitionLifecycleState(verification_lifecycle_authorization);
-                }, operation_id, attempt_id,
-                   CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                   LifecycleState::VERIFYING, ExecutionStatus::SUCCEEDED,
-                   "Operation::tryTransitionLifecycleState() threw while completing a MATCH verification: ",
-                   retained_verification_result.outcome());
-
-                if (!verification_transition_result.has_value())
-                {
-                    return result;
-                }
-
-                if (*verification_transition_result != LifecycleTransitionResult::TRANSITIONED)
-                {
-                    recordCoordinationFailure(
-                        operation_id,
-                        attempt_id,
-                        CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                        LifecycleState::VERIFYING,
-                        ExecutionStatus::SUCCEEDED,
-                        "Operation lifecycle transition failed during verification-result processing.",
-                        retained_verification_result.outcome());
-
-                    return result;
-                }
-
-                const auto final_verification_lifecycle_state_result = invokeOperation([&]()
-                {
-                    return operation->getLifecycleState();
-                }, operation_id, attempt_id,
-                   CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                   requested_verification_state, ExecutionStatus::SUCCEEDED,
-                   "Operation::getLifecycleState() threw while validating the MATCH verification lifecycle postcondition: ",
-                   retained_verification_result.outcome());
-
-                if (!final_verification_lifecycle_state_result.has_value())
-                {
-                    return result;
-                }
-
-                if (*final_verification_lifecycle_state_result != requested_verification_state)
-                {
-                    recordCoordinationFailure(
-                        operation_id,
-                        attempt_id,
-                        CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
-                        requested_verification_state,
-                        ExecutionStatus::SUCCEEDED,
-                        "Operation did not retain the requested COMPLETED lifecycle state after MATCH verification.",
-                        retained_verification_result.outcome());
-
-                    return result;
-                }
-            }
+                 if (!processMismatchRecovery(
+                                    operation,
+                                    operation_id,
+                                    attempt_id,
+                                    attempt_number,
+                                    false))
+                 {
+                     return result;
+                 }
+             }
         }
 
-
-    }
-
-    return result;
-
-}
+       }
+       return result;
+  }
 
 } // namespace runtime

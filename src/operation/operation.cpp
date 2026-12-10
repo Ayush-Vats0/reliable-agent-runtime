@@ -147,11 +147,21 @@ bool Operation::isLifecycleTransitionPermitted(LifecycleState current_state, Lif
                   return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
                }
         }
+
+        else if (lifecycle_state == LifecycleState::RECOVERING)
+        {
+            if (failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED)
+            {
+                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
+            }
+        }
+
         else
         {
                return LifecycleTransitionResult::FAILURE_CONTEXT_INVALID_FOR_TRANSITION;
         }
      }
+
      else
      {
         if (authorization.getFailureKind().has_value() || authorization.getFailureDetail().has_value())

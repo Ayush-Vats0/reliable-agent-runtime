@@ -260,6 +260,9 @@ bool EventLogViewerSession::runHistoricalRecords(std::istream& input, std::ostre
                 case 4:
                     updated_filter.event_type = EventType::EXECUTION_AUTHORIZATION_INTENT;
                     break;
+                case 5:
+                    updated_filter.event_type = EventType::LATE_RESOLUTION_WARNING;
+                    break;
                 default:
                     output << "Invalid event-type selection. Filter unchanged.\n";
                     continue;

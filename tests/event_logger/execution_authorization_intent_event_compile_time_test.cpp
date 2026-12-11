@@ -21,7 +21,7 @@ static_assert(std::is_same_v<decltype(AuthorizationIntentEvent::attempt_id), Att
 static_assert(std::is_same_v<decltype(AuthorizationIntentEvent::attempt_number), std::uint32_t>, "attempt_number must use std::uint32_t");
 
 // Verify EventPayload contains exactly four alternatives.
-static_assert(std::variant_size_v<EventPayload> == 4, "EventPayload must contain four alternatives");
+static_assert(std::variant_size_v<EventPayload> == 5, "EventPayload must contain five alternatives");
 
 // Verify the new event is included as the fourth alternative.
 static_assert(std::is_same_v<std::variant_alternative_t<3, EventPayload>, ExecutionAuthorizationIntentEvent>,

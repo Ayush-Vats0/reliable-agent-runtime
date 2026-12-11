@@ -62,6 +62,9 @@ const char* eventTypeName(EventType event_type)
 
         case EventType::EXECUTION_AUTHORIZATION_INTENT:
             return "EXECUTION_AUTHORIZATION_INTENT";
+
+        case EventType::LATE_RESOLUTION_WARNING:
+            return "LATE_RESOLUTION_WARNING";
     }
 
     return "UNKNOWN";
@@ -80,6 +83,9 @@ const char* eventTypeName(const EventPayload& payload)
 
     if (std::holds_alternative<ExecutionAuthorizationIntentEvent>(payload))
         return "EXECUTION_AUTHORIZATION_INTENT";
+
+    if (std::holds_alternative<LateResolutionWarningEvent>(payload))
+        return "LATE_RESOLUTION_WARNING";
 
     return "UNKNOWN";
 }
@@ -217,6 +223,7 @@ void EventLogTerminalPresenter::renderEventTypeOptions(std::ostream& output) con
     output << "2. RESTRICTION_RELEASED\n";
     output << "3. RESTRICTION_EXPIRED\n";
     output << "4. EXECUTION_AUTHORIZATION_INTENT\n";
+    output << "5. LATE_RESOLUTION_WARNING\n";
 }
 
 void EventLogTerminalPresenter::renderHistoricalRecords(const HistoricalEventRecordsView& view, std::ostream& output) const

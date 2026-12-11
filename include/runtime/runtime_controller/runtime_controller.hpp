@@ -17,6 +17,10 @@
 #include "runtime/operation/operation_snapshot.hpp"
 #include "runtime/recovery/recovery_policy.hpp"
 #include "runtime/recovery/reconciliation_coordinator.hpp"
+#include "runtime/execution/authoritative_execution_update.hpp"
+#include "runtime/runtime_controller/late_resolution_result.hpp"
+#include "runtime/runtime_controller/late_resolution_reason.hpp"
+#include "runtime/event_logger/pending_event.hpp"
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -59,6 +63,9 @@ public:
     [[nodiscard]]
     AdvancePendingOperationsResult advancePendingOperations();
 
+    [[nodiscard]]
+    LateResolutionResult resolveUnresolvedOperation(const execution::AuthoritativeExecutionUpdate& update);
+
 private:
 
     struct OperationProcessingRecord
@@ -77,6 +84,56 @@ private:
        bool automatic_reconciliation_exhausted{false};
     };
 
+    struct LateResolutionValidation final
+    {
+        LateResolutionReason reason;
+
+        bool coordination_hold_required;
+
+        const Operation* operation;
+    };
+
+    enum class LateResolutionWarningState
+    {
+        SUBMISSION_REQUIRED,
+        APPEND_PENDING,
+        APPEND_CONFIRMED,
+        TERMINAL_FAILURE,
+        LOGGER_STATE_ERROR
+    };
+
+    struct PendingLateResolutionWarning final
+    {
+        PendingEvent event;
+
+        LateResolutionWarningState state{LateResolutionWarningState::SUBMISSION_REQUIRED};
+    };
+
+        enum class LateResolutionCooldownState
+    {
+        REGISTRATION_REQUIRED,
+        REGISTRATION_PENDING,
+        REGISTERED,
+        REGISTRATION_FAILED
+    };
+
+    struct LateResolutionCooldownRecord final
+    {
+        RestrictionId restriction_id;
+        TimePoint expires_at;
+
+        LateResolutionCooldownState state{LateResolutionCooldownState::REGISTRATION_REQUIRED};
+    };
+
+    [[nodiscard]]
+    LateResolutionValidation validateLateResolutionUpdate(const execution::AuthoritativeExecutionUpdate& update) const;
+
+    [[nodiscard]]
+    bool ensureLateResolutionCooldown(const OperationId& operation_id);
+
+    [[nodiscard]]
+    bool advanceLateResolutionCooldowns(const RestrictionEventTransactionResolutionResult& resolution);
+
     std::shared_ptr<const environment::EnvironmentIntegration> environment_integration_;
     IEventLoggerRuntimeService& event_logger_service_;
     std::unordered_map<std::string, PendingPreExecutionBarrier> pending_pre_execution_barriers_;
@@ -94,6 +151,14 @@ private:
     std::optional<RestrictionId> runtime_coordination_restriction_id_{};
     bool unresolved_operation_hold_active_{false};
     std::optional<RestrictionId> unresolved_operation_restriction_id_{};
+    std::map<std::string, PendingLateResolutionWarning> pending_late_resolution_warnings_;
+    std::deque<std::string> pending_late_resolution_warning_order_;
+    // One Registry restriction per terminal late-resolved Operation.
+    // The local deadline independently enforces the cooldown while
+    // Registry registration is pending.
+    std::map<std::string, LateResolutionCooldownRecord> late_resolution_cooldowns_;
+
+    std::optional<TimePoint> late_resolution_cooldown_until_{};
 
     [[nodiscard]]
     RestrictionRegistrationResult activateRuntimeCoordinationHold(const std::string& reason);

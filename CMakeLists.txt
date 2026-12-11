@@ -99,6 +99,9 @@ add_library(tests OBJECT
     tests/recovery/retry_safety_compile_time_test.cpp
     tests/recovery/recovery_policy_contract_compile_time_test.cpp
     tests/recovery/reconciliation_contract_compile_time_test.cpp
+    tests/execution/authoritative_execution_update_compile_time_test.cpp
+    tests/runtime_controller/late_resolution_result_compile_time_test.cpp
+    tests/event_logger/late_resolution_warning_event_compile_time_test.cpp
 )
 
 target_include_directories(tests

@@ -35,8 +35,9 @@ bool EventLogger::isValidEventData(const EventData& data) const noexcept
             return false;
         }
 
-        return std::holds_alternative<RestrictionRegisteredEvent>(data.payload) || std::holds_alternative<RestrictionReleasedEvent>(data.payload)
-               || std::holds_alternative<RestrictionExpiredEvent>(data.payload);
+        return std::holds_alternative<RestrictionRegisteredEvent>(data.payload)
+            || std::holds_alternative<RestrictionReleasedEvent>(data.payload)
+            || std::holds_alternative<RestrictionExpiredEvent>(data.payload);
     }
 
     if (data.domain == EventDomain::RUNTIME)
@@ -47,6 +48,16 @@ bool EventLogger::isValidEventData(const EventData& data) const noexcept
         }
 
         return std::holds_alternative<ExecutionAuthorizationIntentEvent>(data.payload);
+    }
+
+    if (data.domain == EventDomain::DIAGNOSTIC)
+    {
+        if (data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            return false;
+        }
+
+        return std::holds_alternative<LateResolutionWarningEvent>(data.payload);
     }
 
     return false;

@@ -28,6 +28,8 @@
 #include "runtime/recovery/recovery_failure_class.hpp"
 #include "runtime/recovery/retry_safety.hpp"
 #include "runtime/recovery/recovery_decision.hpp"
+#include "runtime/event_logger/late_resolution_warning_event.hpp"
+#include "runtime/event_logger/event_statuses.hpp"
 #include <string>
 #include <optional>
 #include <utility>
@@ -37,6 +39,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include <chrono>
 
 namespace runtime
 {
@@ -78,6 +81,1222 @@ RuntimeController::RuntimeController(
 std::optional<OperationSnapshot> RuntimeController::getOperationResult(const OperationId& operation_id) const
 {
     return operation_registry_.getOperationSnapshot(operation_id);
+}
+
+RuntimeController::LateResolutionValidation RuntimeController::validateLateResolutionUpdate(const execution::AuthoritativeExecutionUpdate& update) const
+{
+    const execution::ExecutionResult& result = update.result();
+
+    const auto validation_result = [](LateResolutionReason reason, bool coordination_hold_required, const Operation* operation = nullptr)
+        {
+            return LateResolutionValidation{
+                reason,
+                coordination_hold_required,
+                operation
+            };
+        };
+
+    // Step 1: Validate the reported execution outcome.
+    // A cast to an invalid enum value must not pass validation.
+    switch (result.outcome())
+    {
+        case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
+        case execution::ExecutionOutcome::CONFIRMED_FAILURE:
+        case execution::ExecutionOutcome::PENDING:
+        case execution::ExecutionOutcome::UNKNOWN:
+            break;
+
+        default:
+            return validation_result(
+                LateResolutionReason::EXECUTION_OUTCOME_INVALID,
+                false
+            );
+    }
+
+    // Step 2: Find the registered Operation.
+    const Operation* operation = static_cast<const OperationRegistry&>(operation_registry_).findOperation(result.operationId());
+
+    if (operation == nullptr)
+    {
+        return validation_result(
+            LateResolutionReason::OPERATION_NOT_REGISTERED,
+            false
+        );
+    }
+
+    // Step 3: Verify the exact Operation identity.
+    if (operation->getOperationId() != result.operationId())
+    {
+        return validation_result(
+            LateResolutionReason::INTERNAL_COORDINATION_FAILURE,
+            true,
+            operation
+        );
+    }
+
+    // Step 4: Validate lifecycle eligibility.
+    const LifecycleState lifecycle_state = operation->getLifecycleState();
+
+    if (lifecycle_state == LifecycleState::COMPLETED || lifecycle_state == LifecycleState::FAILED)
+    {
+        return validation_result(
+            LateResolutionReason::OPERATION_ALREADY_TERMINAL,
+            false,
+            operation
+        );
+    }
+
+    if (lifecycle_state != LifecycleState::UNRESOLVED)
+    {
+        return validation_result(
+            LateResolutionReason::OPERATION_NOT_ELIGIBLE,
+            false,
+            operation
+        );
+    }
+
+    // Step 5: Find the Operation's retained processing record.
+    const auto processing_record_iterator = operation_processing_records_.find(result.operationId().getValue());
+
+    if (processing_record_iterator == operation_processing_records_.end())
+    {
+        return validation_result(
+            LateResolutionReason::PROCESSING_RECORD_MISSING,
+            true,
+            operation
+        );
+    }
+
+    const OperationProcessingRecord& processing_record = processing_record_iterator->second;
+
+    // Step 6: Automatic reconciliation must already be exhausted.
+    if (!processing_record.automatic_reconciliation_exhausted)
+    {
+        return validation_result(
+            LateResolutionReason::RECONCILIATION_NOT_EXHAUSTED,
+            true,
+            operation
+        );
+    }
+
+    // Step 7: The retained reconciliation target must match exactly.
+    if (!processing_record.reconciliation_attempt_id.has_value() || processing_record.reconciliation_attempt_id.value() != result.attemptId())
+    {
+        return validation_result(
+            LateResolutionReason::RETAINED_ATTEMPT_MISMATCH,
+            true,
+            operation
+        );
+    }
+
+    // Step 8: Retrieve the exact Attempt.
+    const std::optional<ExecutionAttemptSnapshot> attempt = operation->findAttempt(result.attemptId());
+
+    if (!attempt.has_value())
+    {
+        return validation_result(
+            LateResolutionReason::ATTEMPT_NOT_FOUND,
+            true,
+            operation
+        );
+    }
+
+    // Step 9: Verify the Attempt's Operation association.
+    if (attempt->operation_id != result.operationId())
+    {
+        return validation_result(
+            LateResolutionReason::INTERNAL_COORDINATION_FAILURE,
+            true,
+            operation
+        );
+    }
+
+    // Step 10: Verify that the retained Attempt is the latest Attempt.
+    const OperationSnapshot operation_snapshot = operation->createSnapshot();
+
+    if (operation_snapshot.attempts.empty())
+    {
+        return validation_result(
+            LateResolutionReason::INTERNAL_COORDINATION_FAILURE,
+            true,
+            operation
+        );
+    }
+
+    if (operation_snapshot.attempts.back().attempt_id != result.attemptId())
+    {
+        return validation_result(
+            LateResolutionReason::ATTEMPT_NOT_LATEST,
+            true,
+            operation
+        );
+    }
+
+    // Step 11: Validate one of the two permitted unresolved shapes.
+    const bool unresolved_execution = (attempt->status == ExecutionStatus::PENDING || attempt->status == ExecutionStatus::UNKNOWN) &&
+        !attempt->verification_outcome.has_value();
+
+    const bool unresolved_verification =
+        attempt->status == ExecutionStatus::SUCCEEDED &&
+        attempt->verification_outcome.has_value() &&
+        (*attempt->verification_outcome == verification::VerificationOutcome::UNABLE_TO_VERIFY ||
+         *attempt->verification_outcome == verification::VerificationOutcome::ERROR);
+
+    if (!unresolved_execution && !unresolved_verification)
+    {
+        return validation_result(
+            LateResolutionReason::ATTEMPT_STATE_INVALID,
+            true,
+            operation
+        );
+    }
+
+    // Step 12: Validate compatibility between the existing Attempt
+    // and the newly reported execution outcome.
+    if (unresolved_execution)
+    {
+        if (result.outcome() == execution::ExecutionOutcome::PENDING || result.outcome() == execution::ExecutionOutcome::UNKNOWN)
+        {
+            // This is a recognized but non-final update.
+            // It does not establish execution success or failure.
+            return validation_result(
+                LateResolutionReason::NONTERMINAL_EXECUTION_OUTCOME,
+                false,
+                operation
+            );
+        }
+
+        // CONFIRMED_SUCCESS and CONFIRMED_FAILURE are compatible
+        // with an Attempt whose execution outcome is unresolved.
+        return validation_result(
+            LateResolutionReason::NONE,
+            false,
+            operation
+        );
+    }
+
+    // An Attempt already confirmed as SUCCEEDED cannot be changed
+    // to PENDING, UNKNOWN or FAILED by a late update.
+    if (result.outcome() != execution::ExecutionOutcome::CONFIRMED_SUCCESS)
+    {
+        return validation_result(
+            LateResolutionReason::CONTRADICTORY_EXECUTION_UPDATE,
+            true,
+            operation
+        );
+    }
+
+    return validation_result(
+        LateResolutionReason::NONE,
+        false,
+        operation
+    );
+}
+
+LateResolutionResult RuntimeController::resolveUnresolvedOperation(const execution::AuthoritativeExecutionUpdate& update)
+{
+    const execution::ExecutionResult& execution_result = update.result();
+
+    const OperationId& operation_id = execution_result.operationId();
+    const AttemptId& attempt_id = execution_result.attemptId();
+
+    const auto make_result = [&](LateResolutionStatus status,
+                                 LateResolutionReason reason,
+                                 std::optional<LifecycleState> resulting_state = std::nullopt)
+    {
+        return LateResolutionResult{
+            status,
+            reason,
+            operation_id,
+            attempt_id,
+            resulting_state
+        };
+    };
+
+    // Any inability to establish a reliable result activates
+    // the Runtime Coordination Hold.
+    const auto coordination_failure = [&]()
+    {
+        try
+        {
+            (void)activateRuntimeCoordinationHold(
+                "Runtime coordination failure while processing late authoritative update for Operation " +
+                operation_id.getValue() +
+                ", Attempt " +
+                attempt_id.getValue() + "."
+            );
+        }
+        catch (...)
+        {
+            // Preserve the local safety latch even if hold
+            // registration itself throws.
+            runtime_coordination_hold_active_ = true;
+        }
+
+        return make_result(
+            LateResolutionStatus::COORDINATION_HOLD_ACTIVE,
+            LateResolutionReason::INTERNAL_COORDINATION_FAILURE
+        );
+    };
+
+    // Retain and submit a terminal late-resolution warning.
+    //
+    // The exact PendingEvent and EventId are retained before submission.
+    // A temporary submission failure or exception must never cause
+    // Runtime to generate a replacement EventId.
+    //
+    // Returns:
+    //   true  - the warning is safely retained and its state is known
+    //           or safely retryable.
+    //   false - Runtime cannot establish reliable warning tracking;
+    //           the caller must activate the Coordination Hold.
+
+    const auto retainAndSubmitLateResolutionWarning =
+        [&](const OperationId& warning_operation_id,
+            const AttemptId& warning_attempt_id,
+            std::uint32_t warning_attempt_number,
+            execution::ExecutionOutcome execution_outcome,
+            verification::VerificationOutcome verification_outcome,
+            LifecycleState resulting_lifecycle_state) -> bool
+    {
+        std::string warning_key;
+
+        try
+        {
+            warning_key = warning_operation_id.getValue();
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        // A terminal Operation must have at most one retained
+        // late-resolution warning.
+        if (pending_late_resolution_warnings_.find(warning_key) != pending_late_resolution_warnings_.end())
+        {
+            return false;
+        }
+
+        // Create the Event exactly once.
+        std::optional<PendingEvent> pending_event;
+
+        try
+        {
+            EventData event_data{
+                EventDomain::DIAGNOSTIC,
+                EventSource::RUNTIME_CONTROLLER,
+                LateResolutionWarningEvent{
+                    warning_operation_id,
+                    warning_attempt_id,
+                    warning_attempt_number,
+                    execution_outcome,
+                    verification_outcome,
+                    resulting_lifecycle_state
+                }
+            };
+
+            pending_event.emplace(event_logger_service_.createEvent(std::move(event_data)));
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        // Retain the exact PendingEvent in Runtime-owned storage.
+        decltype(pending_late_resolution_warnings_)::iterator warning_iterator;
+
+        try
+        {
+            const auto insertion_result = pending_late_resolution_warnings_.try_emplace(warning_key, PendingLateResolutionWarning{std::move(*pending_event)});
+
+            if (!insertion_result.second)
+            {
+                return false;
+            }
+
+            warning_iterator = insertion_result.first;
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        // Establish deterministic processing order.
+        // If this fails, roll back the map insertion so the two
+        // containers cannot become inconsistent.
+        try
+        {
+            pending_late_resolution_warning_order_.push_back(warning_key);
+        }
+        catch (...)
+        {
+            pending_late_resolution_warnings_.erase(warning_iterator);
+            return false;
+        }
+
+        PendingLateResolutionWarning& warning = warning_iterator->second;
+
+        // Submit the retained event.
+        EventSubmissionResult submission_result{EventSubmissionStatus::SUBMISSION_FAILED};
+
+        try
+        {
+            submission_result = event_logger_service_.submit(warning.event);
+        }
+        catch (...)
+        {
+            // Submission outcome is uncertain.
+            // Retain the exact event and retry it later.
+            warning.state = LateResolutionWarningState::SUBMISSION_REQUIRED;
+            return true;
+        }
+
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+            {
+                warning.state = LateResolutionWarningState::APPEND_PENDING;
+                return true;
+            }
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+            {
+                // Temporary failure: retry the same PendingEvent.
+                warning.state = LateResolutionWarningState::SUBMISSION_REQUIRED;
+                return true;
+            }
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+            {
+                EventCompletionStatus completion_status{EventCompletionStatus::NOT_FOUND};
+
+                try
+                {
+                    completion_status = event_logger_service_.getCompletionStatus(warning.event.getEventId());
+                }
+                catch (...)
+                {
+                    warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+                    return false;
+                }
+
+                if (completion_status == EventCompletionStatus::APPENDED)
+                {
+                    warning.state = LateResolutionWarningState::APPEND_CONFIRMED;
+                    return true;
+                }
+
+                // ALREADY_APPENDED must agree with the completion
+                // source. Any other result is an inconsistent state.
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+                return false;
+            }
+
+            case EventSubmissionStatus::INVALID_EVENT:
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+            {
+                warning.state = LateResolutionWarningState::TERMINAL_FAILURE;
+                return false;
+            }
+
+            default:
+            {
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+                return false;
+            }
+        }
+    };
+
+    // Step 1: Validate the late update.
+
+    LateResolutionValidation validation;
+
+    try
+    {
+        validation = validateLateResolutionUpdate(update);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (validation.coordination_hold_required)
+    {
+        return coordination_failure();
+    }
+
+    if (validation.reason != LateResolutionReason::NONE)
+    {
+        if (validation.reason == LateResolutionReason::NONTERMINAL_EXECUTION_OUTCOME)
+        {
+            return make_result(
+                LateResolutionStatus::RETAINED_UNRESOLVED,
+                validation.reason,
+                LifecycleState::UNRESOLVED
+            );
+        }
+
+        return make_result(
+            LateResolutionStatus::REJECTED,
+            validation.reason
+        );
+    }
+
+    // Step 2: Retrieve the mutable registered Operation.
+
+    Operation* operation = nullptr;
+
+    try
+    {
+        operation = operation_registry_.findOperation(operation_id);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (operation == nullptr)
+    {
+        return coordination_failure();
+    }
+
+    // Step 3: Retrieve and validate the exact Attempt.
+
+    std::optional<ExecutionAttemptSnapshot> attempt;
+
+    try
+    {
+        attempt = operation->findAttempt(attempt_id);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!attempt.has_value() || attempt->operation_id != operation_id || attempt->attempt_id != attempt_id)
+    {
+        return coordination_failure();
+    }
+
+    const std::uint32_t attempt_number = attempt->attempt_number;
+
+    const bool execution_unresolved =
+        (attempt->status == ExecutionStatus::PENDING ||
+         attempt->status == ExecutionStatus::UNKNOWN) &&
+         !attempt->verification_outcome.has_value();
+
+    const bool verification_unresolved = attempt->status == ExecutionStatus::SUCCEEDED && attempt->verification_outcome.has_value() &&
+        (*attempt->verification_outcome == verification::VerificationOutcome::UNABLE_TO_VERIFY ||
+         *attempt->verification_outcome == verification::VerificationOutcome::ERROR);
+
+    if (!execution_unresolved && !verification_unresolved)
+    {
+        return coordination_failure();
+    }
+
+    // Step 4: Process a late confirmed execution failure.
+    //
+    // This path applies only to an execution-unresolved Attempt.
+    // A previously SUCCEEDED Attempt must never be downgraded.
+
+    if (execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_FAILURE)
+    {
+        if (!execution_unresolved)
+        {
+            return coordination_failure();
+        }
+
+        // 4.1 Retain the confirmed execution failure.
+
+        AttemptStatusUpdateAuthorization failure_authorization{
+            operation_id,
+            attempt_id,
+            attempt->status,
+            ExecutionStatus::FAILED
+        };
+
+        AttemptUpdateResult failure_update;
+
+        try
+        {
+            failure_update = operation->tryUpdateAttemptStatus(failure_authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (failure_update != AttemptUpdateResult::UPDATED)
+        {
+            return coordination_failure();
+        }
+
+        // 4.2 Mark verification as NOT_APPLICABLE.
+        //
+        // A confirmed execution failure is not a successful execution
+        // whose expected postcondition needs to be verified.
+
+        VerificationStatusUpdateAuthorization not_applicable_authorization{
+            operation_id,
+            attempt_id,
+            std::optional<verification::VerificationOutcome>{},
+            verification::VerificationOutcome::NOT_APPLICABLE
+        };
+
+        VerificationOutcomeUpdateResult verification_update;
+
+        try
+        {
+            verification_update = operation->tryUpdateVerificationOutcome(not_applicable_authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (verification_update != VerificationOutcomeUpdateResult::UPDATED)
+        {
+            return coordination_failure();
+        }
+
+        // 4.3 Verify the retained Attempt state.
+
+        std::optional<ExecutionAttemptSnapshot> failed_attempt;
+
+        try
+        {
+            failed_attempt = operation->findAttempt(attempt_id);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (!failed_attempt.has_value() ||
+            failed_attempt->operation_id != operation_id ||
+            failed_attempt->attempt_id != attempt_id ||
+            failed_attempt->attempt_number != attempt_number ||
+            failed_attempt->status != ExecutionStatus::FAILED ||
+            !failed_attempt->verification_outcome.has_value() ||
+            *failed_attempt->verification_outcome != verification::VerificationOutcome::NOT_APPLICABLE)
+        {
+            return coordination_failure();
+        }
+
+        // 4.4 Transition UNRESOLVED -> RECOVERING.
+
+        LifecycleAuthorization recovering_authorization{
+            operation_id,
+            LifecycleState::UNRESOLVED,
+            LifecycleState::RECOVERING
+        };
+
+        LifecycleTransitionResult recovering_transition;
+
+        try
+        {
+            recovering_transition = operation->tryTransitionLifecycleState(recovering_authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (recovering_transition != LifecycleTransitionResult::TRANSITIONED)
+        {
+            return coordination_failure();
+        }
+
+        try
+        {
+            if (operation->getLifecycleState() != LifecycleState::RECOVERING)
+            {
+                return coordination_failure();
+            }
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        // 4.5 Validate the cumulative Attempt count.
+
+        std::uint32_t attempts_used = 0;
+
+        try
+        {
+            const std::size_t attempt_count = operation->getAttemptCount();
+
+            if (attempt_count == 0 || attempt_count != static_cast<std::size_t>(attempt_number))
+            {
+                return coordination_failure();
+            }
+
+            attempts_used = static_cast<std::uint32_t>(attempt_count);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        // 4.6 Evaluate the confirmed failure.
+        //
+        // Retry safety remains NOT_ESTABLISHED. Therefore, Recovery
+        // Policy must reject retry and Runtime must not create an Attempt.
+
+        std::optional<recovery::RecoveryDecision> recovery_decision;
+
+        try
+        {
+            const recovery::RecoveryDecisionContext recovery_context{
+                recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
+                recovery::RetrySafety::NOT_ESTABLISHED,
+                attempts_used
+            };
+
+            recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+        {
+            return coordination_failure();
+        }
+
+        // 4.7 Finalize the Operation as FAILED.
+
+        LifecycleAuthorization failed_authorization{
+            operation_id,
+            LifecycleState::RECOVERING,
+            LifecycleState::FAILED,
+            OperationFailureKind::RECOVERY_NOT_PERMITTED,
+            "Recovery Policy rejected retry after late confirmed execution failure."
+        };
+
+        LifecycleTransitionResult failed_transition;
+
+        try
+        {
+            failed_transition = operation->tryTransitionLifecycleState(failed_authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (failed_transition != LifecycleTransitionResult::TRANSITIONED)
+        {
+            return coordination_failure();
+        }
+
+        // 4.8 Verify the terminal Operation and Attempt postconditions.
+
+        std::optional<OperationSnapshot> terminal_snapshot;
+        std::optional<ExecutionAttemptSnapshot> final_attempt;
+
+        try
+        {
+            terminal_snapshot = operation->createSnapshot();
+            final_attempt = operation->findAttempt(attempt_id);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (!terminal_snapshot.has_value() ||
+            terminal_snapshot->lifecycle_state != LifecycleState::FAILED ||
+            !terminal_snapshot->failure_kind.has_value() ||
+            *terminal_snapshot->failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED ||
+            !terminal_snapshot->failure_detail.has_value() ||
+            terminal_snapshot->failure_detail->empty())
+        {
+            return coordination_failure();
+        }
+
+        if (!final_attempt.has_value() ||
+            final_attempt->operation_id != operation_id ||
+            final_attempt->attempt_id != attempt_id ||
+            final_attempt->attempt_number != attempt_number ||
+            final_attempt->status != ExecutionStatus::FAILED ||
+            !final_attempt->verification_outcome.has_value() ||
+            *final_attempt->verification_outcome != verification::VerificationOutcome::NOT_APPLICABLE)
+        {
+            return coordination_failure();
+        }
+
+        // 4.9 Retain and submit the terminal late-resolution warning.
+
+        if (!ensureLateResolutionCooldown(operation_id))
+        {
+            return coordination_failure();
+        }
+
+        if (!retainAndSubmitLateResolutionWarning(
+                operation_id,
+                attempt_id,
+                final_attempt->attempt_number,
+                execution::ExecutionOutcome::CONFIRMED_FAILURE,
+                verification::VerificationOutcome::NOT_APPLICABLE,
+                LifecycleState::FAILED))
+        {
+            return coordination_failure();
+        }
+
+          return make_result(
+            LateResolutionStatus::PROCESSED,
+            LateResolutionReason::NONE,
+            LifecycleState::FAILED
+        );
+    }
+
+
+    // Step 5: Validate the expected outcome and evidence.
+
+    std::shared_ptr<const common::ValidatedExpectedOutcome> expected_outcome;
+
+    try
+    {
+        expected_outcome = operation->getValidatedExpectedOutcome();
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!expected_outcome || !execution_result.evidence())
+    {
+        return coordination_failure();
+    }
+
+    // Step 6: Retain confirmed execution success.
+    //
+    // An already-SUCCEEDED Attempt must never be downgraded
+    // or redundantly updated.
+
+    if (execution_unresolved)
+    {
+        AttemptStatusUpdateAuthorization authorization{
+            operation_id,
+            attempt_id,
+            attempt->status,
+            ExecutionStatus::SUCCEEDED
+        };
+
+        AttemptUpdateResult update_result;
+
+        try
+        {
+            update_result = operation->tryUpdateAttemptStatus(authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (update_result != AttemptUpdateResult::UPDATED)
+        {
+            return coordination_failure();
+        }
+    }
+
+    // Validate the retained execution status before verification.
+    std::optional<ExecutionAttemptSnapshot> succeeded_attempt;
+
+    try
+    {
+        succeeded_attempt = operation->findAttempt(attempt_id);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!succeeded_attempt.has_value() ||
+        succeeded_attempt->operation_id != operation_id ||
+        succeeded_attempt->attempt_id != attempt_id ||
+        succeeded_attempt->attempt_number != attempt_number ||
+        succeeded_attempt->status != ExecutionStatus::SUCCEEDED)
+    {
+        return coordination_failure();
+    }
+
+    // Step 7: Invoke the Environment Verifier.
+    //
+    // A verifier exception becomes ERROR. It does not change
+    // the already-confirmed execution status.
+
+    verification::VerificationResult verification_result = [&]()
+    {
+        try
+        {
+            return environment_integration_->verifier().verify(
+                operation_id,
+                attempt_id,
+                *expected_outcome,
+                execution_result.evidence()
+            );
+        }
+        catch (...)
+        {
+            return verification::VerificationResult{
+                operation_id,
+                attempt_id,
+                verification::VerificationOutcome::ERROR
+            };
+        }
+    }();
+
+    // Step 8: Validate the verifier's identity and outcome.
+
+    if (verification_result.operationId() != operation_id || verification_result.attemptId() != attempt_id)
+    {
+        return coordination_failure();
+    }
+
+    switch (verification_result.outcome())
+    {
+        case verification::VerificationOutcome::MATCH:
+        case verification::VerificationOutcome::MISMATCH:
+        case verification::VerificationOutcome::UNABLE_TO_VERIFY:
+        case verification::VerificationOutcome::ERROR:
+            break;
+
+        case verification::VerificationOutcome::NOT_APPLICABLE:
+        default:
+            return coordination_failure();
+    }
+
+    // Step 9: Retain the verification outcome.
+    //
+    // For an execution-unresolved Attempt, the expected previous
+    // outcome is empty.
+    //
+    // For a verification-unresolved Attempt, the previous
+    // UNABLE_TO_VERIFY or ERROR outcome is explicitly supplied.
+
+    VerificationStatusUpdateAuthorization verification_authorization{
+        operation_id,
+        attempt_id,
+        attempt->verification_outcome,
+        verification_result.outcome()
+    };
+
+    VerificationOutcomeUpdateResult verification_update;
+
+    try
+    {
+        verification_update = operation->tryUpdateVerificationOutcome(verification_authorization);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (verification_update != VerificationOutcomeUpdateResult::UPDATED)
+    {
+        return coordination_failure();
+    }
+
+    // Validate the retained Attempt after the verification update.
+    std::optional<ExecutionAttemptSnapshot> verified_attempt;
+
+    try
+    {
+        verified_attempt = operation->findAttempt(attempt_id);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!verified_attempt.has_value() ||
+        verified_attempt->operation_id != operation_id ||
+        verified_attempt->attempt_id != attempt_id ||
+        verified_attempt->attempt_number != attempt_number ||
+        verified_attempt->status != ExecutionStatus::SUCCEEDED ||
+        !verified_attempt->verification_outcome.has_value() ||
+        *verified_attempt->verification_outcome != verification_result.outcome())
+    {
+        return coordination_failure();
+    }
+
+    // Step 10: Preserve unresolved lifecycle for outcomes that
+    // still do not establish the expected postcondition.
+
+    if (verification_result.outcome() == verification::VerificationOutcome::UNABLE_TO_VERIFY ||
+        verification_result.outcome() == verification::VerificationOutcome::ERROR)
+    {
+        return make_result(
+            LateResolutionStatus::RETAINED_UNRESOLVED,
+            LateResolutionReason::NONE,
+            LifecycleState::UNRESOLVED
+        );
+    }
+
+    // Step 11: Enter VERIFYING.
+    //
+    // This transition is permitted from UNRESOLVED.
+
+    LifecycleAuthorization verifying_authorization{
+        operation_id,
+        LifecycleState::UNRESOLVED,
+        LifecycleState::VERIFYING
+    };
+
+    LifecycleTransitionResult verifying_transition;
+
+    try
+    {
+        verifying_transition = operation->tryTransitionLifecycleState(verifying_authorization);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (verifying_transition != LifecycleTransitionResult::TRANSITIONED)
+    {
+        return coordination_failure();
+    }
+
+    try
+    {
+        if (operation->getLifecycleState() != LifecycleState::VERIFYING)
+        {
+            return coordination_failure();
+        }
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    // Step 11A: MATCH completes the logical Operation.-
+
+    if (verification_result.outcome() == verification::VerificationOutcome::MATCH)
+    {
+        LifecycleAuthorization completion_authorization{
+            operation_id,
+            LifecycleState::VERIFYING,
+            LifecycleState::COMPLETED
+        };
+
+        LifecycleTransitionResult completion_transition;
+
+        try
+        {
+            completion_transition = operation->tryTransitionLifecycleState(completion_authorization);
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (completion_transition != LifecycleTransitionResult::TRANSITIONED)
+        {
+            return coordination_failure();
+        }
+
+        std::optional<ExecutionAttemptSnapshot> final_attempt;
+
+        try
+        {
+            final_attempt = operation->findAttempt(attempt_id);
+
+            if (operation->getLifecycleState() != LifecycleState::COMPLETED)
+            {
+                return coordination_failure();
+            }
+        }
+        catch (...)
+        {
+            return coordination_failure();
+        }
+
+        if (!final_attempt.has_value() ||
+            final_attempt->operation_id != operation_id ||
+            final_attempt->attempt_id != attempt_id ||
+            final_attempt->attempt_number != attempt_number ||
+            final_attempt->status != ExecutionStatus::SUCCEEDED ||
+            !final_attempt->verification_outcome.has_value() ||
+            *final_attempt->verification_outcome != verification::VerificationOutcome::MATCH)
+        {
+            return coordination_failure();
+        }
+
+        // Retain and submit the terminal late-resolution warning.
+
+        if (!ensureLateResolutionCooldown(operation_id))
+        {
+            return coordination_failure();
+        }
+
+        if (!retainAndSubmitLateResolutionWarning(
+                operation_id,
+                attempt_id,
+                final_attempt->attempt_number,
+                execution::ExecutionOutcome::CONFIRMED_SUCCESS,
+                verification::VerificationOutcome::MATCH,
+                LifecycleState::COMPLETED))
+        {
+            return coordination_failure();
+        }
+
+        return make_result(
+            LateResolutionStatus::PROCESSED,
+            LateResolutionReason::NONE,
+            LifecycleState::COMPLETED
+        );
+    }
+
+    // Step 11B: MISMATCH enters recovery evaluation.
+    //
+    // Execution remains SUCCEEDED. Retry safety is not
+    // established, so a new Attempt must not be created.
+
+    LifecycleAuthorization recovering_authorization{
+        operation_id,
+        LifecycleState::VERIFYING,
+        LifecycleState::RECOVERING
+    };
+
+    LifecycleTransitionResult recovering_transition;
+
+    try
+    {
+        recovering_transition = operation->tryTransitionLifecycleState(recovering_authorization);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (recovering_transition != LifecycleTransitionResult::TRANSITIONED)
+    {
+        return coordination_failure();
+    }
+
+    std::uint32_t attempts_used = 0;
+
+    try
+    {
+        const std::size_t attempt_count = operation->getAttemptCount();
+
+        if (attempt_count == 0 || attempt_count != static_cast<std::size_t>(attempt_number))
+        {
+            return coordination_failure();
+        }
+
+        attempts_used = static_cast<std::uint32_t>(attempt_count);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    std::optional<recovery::RecoveryDecision> recovery_decision;
+
+    try
+    {
+        const recovery::RecoveryDecisionContext recovery_context{
+            recovery::RecoveryFailureClass::OUTCOME_MISMATCH,
+            recovery::RetrySafety::NOT_ESTABLISHED,
+            attempts_used
+        };
+
+        recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+    {
+        return coordination_failure();
+    }
+
+    // Retry is rejected. Preserve the successful execution and
+    // mismatch evidence, and finalize the logical Operation.
+    LifecycleAuthorization failed_authorization{
+        operation_id,
+        LifecycleState::RECOVERING,
+        LifecycleState::FAILED,
+        OperationFailureKind::RECOVERY_NOT_PERMITTED,
+        "Recovery Policy rejected retry after late verification MISMATCH."
+    };
+
+    LifecycleTransitionResult failed_transition;
+
+    try
+    {
+        failed_transition = operation->tryTransitionLifecycleState(failed_authorization);
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (failed_transition != LifecycleTransitionResult::TRANSITIONED)
+    {
+        return coordination_failure();
+    }
+
+    std::optional<ExecutionAttemptSnapshot> final_attempt;
+
+    try
+    {
+        final_attempt = operation->findAttempt(attempt_id);
+
+        if (operation->getLifecycleState() != LifecycleState::FAILED)
+        {
+            return coordination_failure();
+        }
+    }
+    catch (...)
+    {
+        return coordination_failure();
+    }
+
+    if (!final_attempt.has_value() ||
+        final_attempt->operation_id != operation_id ||
+        final_attempt->attempt_id != attempt_id ||
+        final_attempt->attempt_number != attempt_number ||
+        final_attempt->status != ExecutionStatus::SUCCEEDED ||
+        !final_attempt->verification_outcome.has_value() ||
+        *final_attempt->verification_outcome != verification::VerificationOutcome::MISMATCH)
+    {
+        return coordination_failure();
+    }
+
+    // Retain and submit the terminal late-resolution warning.
+
+    if (!ensureLateResolutionCooldown(operation_id))
+        {
+            return coordination_failure();
+        }
+
+    if (!retainAndSubmitLateResolutionWarning(
+            operation_id,
+            attempt_id,
+            final_attempt->attempt_number,
+            execution::ExecutionOutcome::CONFIRMED_SUCCESS,
+            verification::VerificationOutcome::MISMATCH,
+            LifecycleState::FAILED))
+    {
+        return coordination_failure();
+    }
+
+    return make_result(
+        LateResolutionStatus::PROCESSED,
+        LateResolutionReason::NONE,
+        LifecycleState::FAILED
+    );
 }
 
 RestrictionRegistrationResult RuntimeController::activateRuntimeCoordinationHold(const std::string& reason)
@@ -209,6 +1428,312 @@ void RuntimeController::activateUnresolvedOperationHold(const OperationId& opera
     }
 }
 
+bool RuntimeController::ensureLateResolutionCooldown(const OperationId& operation_id)
+{
+    const std::string operation_key = operation_id.getValue();
+
+    try
+    {
+        auto cooldown_iterator = late_resolution_cooldowns_.find(operation_key);
+
+        // Create the identity and deadline exactly once.
+        if (cooldown_iterator == late_resolution_cooldowns_.end())
+        {
+            const TimePoint expires_at = clock_.now() + std::chrono::seconds{30};
+
+            RestrictionId restriction_id = identifier_provider_.nextRestrictionId();
+
+            LateResolutionCooldownRecord record{
+                std::move(restriction_id),
+                expires_at,
+                LateResolutionCooldownState::REGISTRATION_REQUIRED
+            };
+
+            cooldown_iterator = late_resolution_cooldowns_.emplace(
+                operation_key,
+                std::move(record)).first;
+        }
+
+        LateResolutionCooldownRecord& cooldown = cooldown_iterator->second;
+
+        // Maintain the maximum local deadline. This is independent
+        // of whether the Registry has committed its restriction yet.
+        if (!late_resolution_cooldown_until_.has_value() || cooldown.expires_at > late_resolution_cooldown_until_.value())
+        {
+            late_resolution_cooldown_until_ = cooldown.expires_at;
+        }
+
+        if (cooldown.state == LateResolutionCooldownState::REGISTRATION_FAILED)
+        {
+            return false;
+        }
+
+        // First check for an already committed Registry record.
+        std::optional<RestrictionSnapshot> existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+        if (existing.has_value())
+        {
+            const bool metadata_matches = existing->restriction_id == cooldown.restriction_id &&
+                existing->restriction_type == RestrictionType::COOLDOWN &&
+                existing->expires_at.has_value() &&
+                existing->expires_at.value() == cooldown.expires_at;
+
+            const bool committed_status = existing->status == RestrictionStatus::ACTIVE || existing->status == RestrictionStatus::EXPIRED;
+
+            if (!metadata_matches || !committed_status)
+            {
+                cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                (void)activateRuntimeCoordinationHold("Late-resolution cooldown Registry record does not match its retained identity or metadata.");
+
+                return false;
+            }
+
+            cooldown.state = LateResolutionCooldownState::REGISTERED;
+            return true;
+        }
+
+        // Resolve the original transaction before considering a retry.
+        const RestrictionEventTransactionResolutionResult resolution = restriction_registry_.resolvePendingEventTransactions();
+
+        for (const auto& unresolved : resolution.unresolved_transactions)
+        {
+            if (unresolved.restriction_id != cooldown.restriction_id)
+            {
+                continue;
+            }
+
+            switch (unresolved.issue)
+            {
+                case RestrictionEventTransactionIssue::PENDING:
+                case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                {
+                    cooldown.state = LateResolutionCooldownState::REGISTRATION_PENDING;
+
+                    return true;
+                }
+
+                case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                case RestrictionEventTransactionIssue::INVALID_EVENT:
+                case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                {
+                    cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                    (void)activateRuntimeCoordinationHold("Late-resolution cooldown Registry transaction entered a terminal failure state.");
+
+                    return false;
+                }
+            }
+        }
+
+        // Resolution may have committed the record.
+        existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+        if (existing.has_value())
+        {
+            const bool metadata_matches = existing->restriction_id == cooldown.restriction_id &&
+                existing->restriction_type == RestrictionType::COOLDOWN &&
+                existing->expires_at.has_value() &&
+                existing->expires_at.value() == cooldown.expires_at;
+
+            const bool committed_status = existing->status == RestrictionStatus::ACTIVE || existing->status == RestrictionStatus::EXPIRED;
+
+            if (!metadata_matches || !committed_status)
+            {
+                cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                (void)activateRuntimeCoordinationHold("Late-resolution cooldown Registry record failed post-resolution validation.");
+
+                return false;
+            }
+
+            cooldown.state = LateResolutionCooldownState::REGISTERED;
+            return true;
+        }
+
+        // The original transaction is no longer pending and no
+        // record was committed. Retry only while the original
+        // deadline remains in the future, using the same ID.
+        if (clock_.now() >= cooldown.expires_at)
+        {
+            cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+            (void)activateRuntimeCoordinationHold("Late-resolution cooldown registration was not confirmed before its original deadline.");
+
+            return false;
+        }
+
+        RestrictionActivationAuthorization authorization(
+            cooldown.restriction_id,
+            RestrictionType::COOLDOWN,
+            cooldown.expires_at,
+            "Thirty-second cooldown following terminal late resolution of Operation " +
+                operation_key + "."
+        );
+
+        const RestrictionRegistrationResult registration_result = restriction_registry_.registerRestriction(authorization);
+
+        switch (registration_result)
+        {
+            case RestrictionRegistrationResult::REGISTERED:
+            {
+                existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+                if (!existing.has_value() ||
+                    existing->restriction_type != RestrictionType::COOLDOWN ||
+                    existing->status != RestrictionStatus::ACTIVE ||
+                    !existing->expires_at.has_value() ||
+                    existing->expires_at.value() != cooldown.expires_at)
+                {
+                    cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                    (void)activateRuntimeCoordinationHold("Late-resolution cooldown registration returned REGISTERED but its Registry record could not be verified.");
+
+                    return false;
+                }
+
+                cooldown.state = LateResolutionCooldownState::REGISTERED;
+
+                return true;
+            }
+
+            case RestrictionRegistrationResult::PENDING:
+            {
+                cooldown.state = LateResolutionCooldownState::REGISTRATION_PENDING;
+
+                return true;
+            }
+
+            default:
+            {
+                cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                (void)activateRuntimeCoordinationHold("Late-resolution cooldown registration failed definitively.");
+
+                return false;
+            }
+        }
+    }
+    catch (...)
+    {
+        // Preserve the local deadline and retained ID if they were
+        // already created. Never generate a replacement ID here.
+        runtime_coordination_hold_active_ = true;
+
+        try
+        {
+            (void)activateRuntimeCoordinationHold("Exception while establishing a late-resolution cooldown.");
+        }
+        catch (...)
+        {
+            runtime_coordination_hold_active_ = true;
+        }
+
+        return false;
+    }
+}
+
+bool RuntimeController::advanceLateResolutionCooldowns(const RestrictionEventTransactionResolutionResult& resolution)
+{
+    try
+    {
+        for (auto& entry : late_resolution_cooldowns_)
+        {
+            const std::string& operation_key = entry.first;
+            LateResolutionCooldownRecord& cooldown = entry.second;
+
+            const std::optional<RestrictionSnapshot> existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+            if (existing.has_value())
+            {
+                const bool metadata_matches =
+                    existing->restriction_id == cooldown.restriction_id &&
+                    existing->restriction_type == RestrictionType::COOLDOWN &&
+                    existing->expires_at.has_value() &&
+                    existing->expires_at.value() == cooldown.expires_at;
+
+                const bool committed_status = existing->status == RestrictionStatus::ACTIVE || existing->status == RestrictionStatus::EXPIRED;
+
+                if (!metadata_matches || !committed_status)
+                {
+                    cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                    (void)activateRuntimeCoordinationHold("Late-resolution cooldown Registry record failed validation during transaction refresh.");
+
+                    return false;
+                }
+
+                cooldown.state = LateResolutionCooldownState::REGISTERED;
+
+                continue;
+            }
+
+            const auto unresolved_iterator = std::find_if(
+                    resolution.unresolved_transactions.begin(),
+                    resolution.unresolved_transactions.end(),
+                    [&](const RestrictionEventTransactionResolution& transaction)
+                    {
+                        return transaction.restriction_id == cooldown.restriction_id;
+                    }
+                );
+
+            if (unresolved_iterator != resolution.unresolved_transactions.end())
+            {
+                switch (unresolved_iterator->issue)
+                {
+                    case RestrictionEventTransactionIssue::PENDING:
+                    case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                    case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                    {
+                        cooldown.state = LateResolutionCooldownState::REGISTRATION_PENDING;
+
+                        continue;
+                    }
+
+                    case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                    case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                    case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                    case RestrictionEventTransactionIssue::INVALID_EVENT:
+                    case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                    {
+                        cooldown.state = LateResolutionCooldownState::REGISTRATION_FAILED;
+
+                        (void)activateRuntimeCoordinationHold("Late-resolution cooldown transaction has a terminal Registry issue.");
+
+                        return false;
+                    }
+                }
+            }
+
+            // No committed record and no unresolved transaction:
+            // retry using the retained ID and original deadline.
+            if (!ensureLateResolutionCooldown(OperationId{operation_key}))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    catch (...)
+    {
+        runtime_coordination_hold_active_ = true;
+
+        try
+        {
+            (void)activateRuntimeCoordinationHold("Exception while refreshing late-resolution cooldown registrations.");
+        }
+        catch (...)
+        {
+            runtime_coordination_hold_active_ = true;
+        }
+
+        return false;
+    }
+}
 
 ActionProcessingResult RuntimeController::processAction(const ActionIntent& intent)
 {
@@ -234,6 +1759,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
         result.status = ActionProcessingStatus::ADMISSION_HOLD;
 
         result.reason_codes.push_back("RUNTIME_COORDINATION_HOLD_ACTIVE");
+
+        return result;
+    }
+
+        if (late_resolution_cooldown_until_.has_value() && clock_.now() < late_resolution_cooldown_until_.value())
+    {
+        result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+        result.reason_codes.push_back("LATE_RESOLUTION_COOLDOWN_ACTIVE");
 
         return result;
     }
@@ -3453,23 +4987,6 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
             return false;
         }
 
-        if (!terminal_attempt.has_value() ||
-            terminal_attempt->operation_id != operation_id ||
-            terminal_attempt->attempt_id != attempt_id ||
-            terminal_attempt->attempt_number != attempt_number ||
-            terminal_attempt->status != ExecutionStatus::SUCCEEDED ||
-            !terminal_attempt->verification_outcome.has_value() ||
-            *terminal_attempt->verification_outcome != verification::VerificationOutcome::MISMATCH)
-        {
-            recordCoordinationFailure(
-                operation_id, attempt_id, failure_stage,
-                LifecycleState::FAILED, ExecutionStatus::SUCCEEDED,
-                "Attempt postcondition failed: confirmed execution success or MISMATCH was not preserved.",
-                verification::VerificationOutcome::MISMATCH);
-
-            return false;
-        }
-
         // Step A6.5.7: Retire the reconciliation target when applicable.
 
         if (reconciliation_target_expected)
@@ -3582,6 +5099,84 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     std::nullopt,
                     "Pending barrier map contains an unordered entry with an invalid event payload.");
             }
+
+            return result;
+        }
+    }
+
+        // Step 1.1: Validate the consistency of the retained
+    // late-resolution warning map and ordered index.
+
+    std::unordered_set<std::string> ordered_warning_keys{};
+
+    ordered_warning_keys.reserve(
+        pending_late_resolution_warning_order_.size()
+    );
+
+    for (const std::string& warning_key :
+         pending_late_resolution_warning_order_)
+    {
+        if (!ordered_warning_keys.insert(warning_key).second)
+        {
+            activateLoggerStateHold(
+                "Duplicate OperationId exists in the late-resolution warning order."
+            );
+
+            return result;
+        }
+
+        const auto warning_iterator =
+            pending_late_resolution_warnings_.find(warning_key);
+
+        if (warning_iterator == pending_late_resolution_warnings_.end())
+        {
+            activateLoggerStateHold(
+                "Late-resolution warning order references a missing warning."
+            );
+
+            return result;
+        }
+
+        const auto* warning_payload =
+            std::get_if<LateResolutionWarningEvent>(
+                &warning_iterator->second.event.getData().payload
+            );
+
+        if (warning_payload == nullptr)
+        {
+            activateLoggerStateHold(
+                "Retained late-resolution warning has an invalid event payload."
+            );
+
+            return result;
+        }
+
+        if (warning_payload->operation_id.getValue() != warning_key)
+        {
+            activateLoggerStateHold(
+                "Late-resolution warning map key does not match its event OperationId."
+            );
+
+            return result;
+        }
+    }
+
+    // Every map entry must have exactly one corresponding
+    // ordered-index entry.
+    for (const auto& [warning_key, warning] : pending_late_resolution_warnings_)
+    {
+        if (std::count(pending_late_resolution_warning_order_.begin(), pending_late_resolution_warning_order_.end(), warning_key) != 1)
+        {
+            activateLoggerStateHold("Late-resolution warning map entry does not have exactly one ordered-index entry.");
+
+            return result;
+        }
+
+        const auto* warning_payload = std::get_if<LateResolutionWarningEvent>(&warning.event.getData().payload);
+
+        if (warning_payload == nullptr || warning_payload->operation_id.getValue() != warning_key)
+        {
+            activateLoggerStateHold("Late-resolution warning map contains an inconsistent event identity.");
 
             return result;
         }
@@ -3730,6 +5325,106 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         }
     }
 
+    // Step 2.1: Retry retained late-resolution warning submissions.
+    //
+    // Always submit the exact PendingEvent retained by Runtime.
+    // Never create a replacement EventId during a retry.
+
+    for (const std::string& warning_key : pending_late_resolution_warning_order_)
+    {
+        PendingLateResolutionWarning& warning = pending_late_resolution_warnings_.at(warning_key);
+
+        if (warning.state != LateResolutionWarningState::SUBMISSION_REQUIRED)
+        {
+            continue;
+        }
+
+        EventSubmissionResult submission_result{EventSubmissionStatus::SUBMISSION_FAILED};
+
+        try
+        {
+            submission_result = event_logger_service_.submit(warning.event);
+        }
+        catch (...)
+        {
+            // The submission outcome is uncertain.
+            // Retain and retry this exact PendingEvent later.
+            warning.state = LateResolutionWarningState::SUBMISSION_REQUIRED;
+
+            return result;
+        }
+
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+            {
+                warning.state = LateResolutionWarningState::APPEND_PENDING;
+
+                break;
+            }
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+            {
+                // Temporary failure. Retry the same PendingEvent
+                // during a later advancement.
+                warning.state = LateResolutionWarningState::SUBMISSION_REQUIRED;
+
+                break;
+            }
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+            {
+                EventCompletionStatus completion_status{EventCompletionStatus::NOT_FOUND};
+
+                try
+                {
+                    completion_status = event_logger_service_.getCompletionStatus(warning.event.getEventId());
+                }
+                catch (...)
+                {
+                    warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+                    activateLoggerStateHold("The Logger completion status could not be retrieved for an already-appended late-resolution warning.");
+
+                    return result;
+                }
+
+                if (completion_status == EventCompletionStatus::APPENDED)
+                {
+                    warning.state = LateResolutionWarningState::APPEND_CONFIRMED;
+
+                    break;
+                }
+
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold("The Logger reported an inconsistent completion status for an already-appended late-resolution warning.");
+
+                return result;
+            }
+
+            case EventSubmissionStatus::INVALID_EVENT:
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+            {
+                warning.state = LateResolutionWarningState::TERMINAL_FAILURE;
+
+                activateLoggerStateHold("The Logger rejected a retained late-resolution warning or reported an EventId conflict.");
+
+                return result;
+            }
+
+            default:
+            {
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold("The Logger returned an unrecognized submission status for a late-resolution warning.");
+
+                return result;
+            }
+        }
+    }
+
     // Step 3: Reconcile the Logger FIFO head first.
 
     try
@@ -3807,7 +5502,17 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         return result;
     }
 
-    // Step 4: Refresh completion states for pending barriers.
+    // Registry transaction resolution has already run. Confirm
+    // committed cooldown records, retain pending transactions,
+    // and retry only when the original transaction is no longer
+    // pending and the original deadline has not expired.
+
+    if (!advanceLateResolutionCooldowns(result.restriction_resolution_result.value()))
+    {
+        return result;
+    }
+
+    // Step 3.2: Refresh completion states for pending barriers.
 
     for (const std::string& operation_key : pending_barrier_order_)
     {
@@ -3843,7 +5548,115 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         }
     }
 
-    // Step 3.2: Propagate terminal pre-execution append failures
+    // Step 3.3: Refresh completion states for pending
+    // late-resolution warning events.
+
+    for (const std::string& warning_key : pending_late_resolution_warning_order_)
+    {
+        PendingLateResolutionWarning& warning = pending_late_resolution_warnings_.at(warning_key);
+
+        if (warning.state != LateResolutionWarningState::APPEND_PENDING)
+        {
+            continue;
+        }
+
+        EventCompletionStatus completion_status{EventCompletionStatus::NOT_FOUND};
+
+        try
+        {
+            completion_status = event_logger_service_.getCompletionStatus(warning.event.getEventId());
+        }
+        catch (...)
+        {
+            warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+            activateLoggerStateHold("The Logger completion status could not be retrieved while refreshing a pending late-resolution warning.");
+
+            return result;
+        }
+
+        switch (completion_status)
+        {
+            case EventCompletionStatus::APPENDED:
+            {
+                warning.state = LateResolutionWarningState::APPEND_CONFIRMED;
+
+                break;
+            }
+
+            case EventCompletionStatus::PENDING:
+            case EventCompletionStatus::OUTCOME_UNKNOWN:
+            {
+                // The warning remains retained.
+                // Its completion will be checked in a later advancement.
+                warning.state = LateResolutionWarningState::APPEND_PENDING;
+
+                break;
+            }
+
+            case EventCompletionStatus::NOT_FOUND:
+            {
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold("The Logger could not find a retained late-resolution warning.");
+
+                return result;
+            }
+
+            case EventCompletionStatus::TERMINAL_FAILURE:
+            {
+                warning.state = LateResolutionWarningState::TERMINAL_FAILURE;
+
+                activateLoggerStateHold("The Logger reported terminal append failure for a late-resolution warning.");
+
+                return result;
+            }
+
+            default:
+            {
+                warning.state = LateResolutionWarningState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold("The Logger returned an unrecognized completion status for a late-resolution warning.");
+
+                return result;
+            }
+        }
+    }
+
+    // Step 3.4: Retire only warnings whose append has been
+    // positively confirmed by the Event Logger.
+    //
+    // Warnings with uncertain or failed outcomes remain retained
+    // for diagnosis and recovery.
+
+    auto warning_order_iterator = pending_late_resolution_warning_order_.begin();
+
+    while (warning_order_iterator != pending_late_resolution_warning_order_.end())
+    {
+        const std::string warning_key = *warning_order_iterator;
+
+        auto warning_iterator = pending_late_resolution_warnings_.find(warning_key);
+
+        if (warning_iterator == pending_late_resolution_warnings_.end())
+        {
+            activateLoggerStateHold("Late-resolution warning disappeared before confirmed retirement.");
+
+            return result;
+        }
+
+        if (warning_iterator->second.state == LateResolutionWarningState::APPEND_CONFIRMED)
+        {
+            pending_late_resolution_warnings_.erase(warning_iterator);
+
+            warning_order_iterator = pending_late_resolution_warning_order_.erase(warning_order_iterator);
+
+            continue;
+        }
+
+        ++warning_order_iterator;
+    }
+
+    // Step 3.5: Propagate terminal pre-execution append failures
     // to their Operations before retiring the barriers.
     //
     // A terminal barrier must never remain attached to an Operation
@@ -6193,6 +8006,16 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
     for (const std::string& operation_key : confirmed_operation_keys)
     {
+
+        // A late-resolution cooldown blocks execution dispatch,
+        // including Operations admitted before the cooldown began.
+        if (late_resolution_cooldown_until_.has_value() && clock_.now() < late_resolution_cooldown_until_.value())
+        {
+            // Do not dispatch confirmed barriers during the cooldown.
+            // Continue the function so existing Operations can still
+            // be reconciled.
+            break;
+        }
 
         // An unresolved execution outcome blocks all subsequent
         // execution dispatch. Logger advancement and reconciliation

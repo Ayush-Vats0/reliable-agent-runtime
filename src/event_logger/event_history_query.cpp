@@ -24,6 +24,9 @@ bool matchesEventType(const EventPayload& payload, EventType event_type)
 
         case EventType::EXECUTION_AUTHORIZATION_INTENT:
             return std::holds_alternative<ExecutionAuthorizationIntentEvent>(payload);
+
+        case EventType::LATE_RESOLUTION_WARNING:
+            return std::holds_alternative<LateResolutionWarningEvent>(payload);
     }
 
     return false;

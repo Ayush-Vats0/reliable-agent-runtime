@@ -40,9 +40,68 @@
 #include <cstdint>
 #include <type_traits>
 #include <chrono>
+#include <limits>
 
 namespace runtime
 {
+
+namespace
+{
+
+[[nodiscard]]
+bool isRecognizedExecutionEffectDisposition(execution::ExecutionEffectDisposition disposition) noexcept
+{
+    switch (disposition)
+    {
+        case execution::ExecutionEffectDisposition::NO_EFFECT_CONFIRMED:
+        case execution::ExecutionEffectDisposition::EFFECT_CONFIRMED:
+        case execution::ExecutionEffectDisposition::EFFECT_UNKNOWN:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]]
+std::optional<recovery::RetrySafety> assessRetrySafety(const execution::ExecutionResult& execution_result, execution::ExecutionOutcome expected_outcome) noexcept
+{
+    // Retry assessment is permitted only for the exact
+    // terminal execution outcome expected by the caller.
+    if (execution_result.outcome() != expected_outcome)
+    {
+        return std::nullopt;
+    }
+
+    switch (expected_outcome)
+    {
+        case execution::ExecutionOutcome::CONFIRMED_SUCCESS:
+        case execution::ExecutionOutcome::CONFIRMED_FAILURE:
+            break;
+
+        case execution::ExecutionOutcome::PENDING:
+        case execution::ExecutionOutcome::UNKNOWN:
+        default:
+            return std::nullopt;
+    }
+
+    switch (execution_result.effectDisposition())
+    {
+        case execution::ExecutionEffectDisposition::NO_EFFECT_CONFIRMED:
+            return recovery::RetrySafety::SAFE;
+
+        case execution::ExecutionEffectDisposition::EFFECT_CONFIRMED:
+            return recovery::RetrySafety::UNSAFE;
+
+        case execution::ExecutionEffectDisposition::EFFECT_UNKNOWN:
+            return recovery::RetrySafety::NOT_ESTABLISHED;
+
+        default:
+            return std::nullopt;
+    }
+}
+
+} // namespace
 
 RuntimeController::RuntimeController(
     std::shared_ptr<const environment::EnvironmentIntegration> environment_integration,
@@ -111,6 +170,11 @@ RuntimeController::LateResolutionValidation RuntimeController::validateLateResol
                 LateResolutionReason::EXECUTION_OUTCOME_INVALID,
                 false
             );
+    }
+
+    if (!isRecognizedExecutionEffectDisposition(result.effectDisposition()))
+    {
+           return validation_result(LateResolutionReason::INTERNAL_COORDINATION_FAILURE, true);
     }
 
     // Step 2: Find the registered Operation.
@@ -607,6 +671,13 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
             return coordination_failure();
         }
 
+        const auto retry_safety = assessRetrySafety(execution_result, execution::ExecutionOutcome::CONFIRMED_FAILURE);
+
+        if (!retry_safety.has_value() || execution_result.operationId() != operation_id || execution_result.attemptId() != attempt_id)
+        {
+            return coordination_failure();
+        }
+
         // 4.1 Retain the confirmed execution failure.
 
         AttemptStatusUpdateAuthorization failure_authorization{
@@ -741,9 +812,9 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
         }
 
         // 4.6 Evaluate the confirmed failure.
-        //
-        // Retry safety remains NOT_ESTABLISHED. Therefore, Recovery
-        // Policy must reject retry and Runtime must not create an Attempt.
+        // Retry safety is derived from the authoritative ExecutionResult.
+        // The current Runtime path requires Recovery Policy to reject retry;
+       // approved-retry execution is not implemented yet.
 
         std::optional<recovery::RecoveryDecision> recovery_decision;
 
@@ -751,7 +822,7 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
         {
             const recovery::RecoveryDecisionContext recovery_context{
                 recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
-                recovery::RetrySafety::NOT_ESTABLISHED,
+                *retry_safety,
                 attempts_used
             };
 
@@ -1156,8 +1227,16 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
     // Step 11B: MISMATCH enters recovery evaluation.
     //
-    // Execution remains SUCCEEDED. Retry safety is not
-    // established, so a new Attempt must not be created.
+    // Execution remains SUCCEEDED. Retry safety is assessed from
+    // the authoritative ExecutionResult. Approved-retry execution
+    // is not implemented yet, so no new Attempt may be created here.
+
+    const auto retry_safety = assessRetrySafety(execution_result, execution::ExecutionOutcome::CONFIRMED_SUCCESS);
+
+    if (!retry_safety.has_value() || execution_result.operationId() != operation_id || execution_result.attemptId() != attempt_id)
+    {
+       return coordination_failure();
+    }
 
     LifecycleAuthorization recovering_authorization{
         operation_id,
@@ -1205,7 +1284,7 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
     {
         const recovery::RecoveryDecisionContext recovery_context{
             recovery::RecoveryFailureClass::OUTCOME_MISMATCH,
-            recovery::RetrySafety::NOT_ESTABLISHED,
+            *retry_safety,
             attempts_used
         };
 
@@ -1339,7 +1418,7 @@ RestrictionRegistrationResult RuntimeController::activateRuntimeCoordinationHold
         {
             // Only our expected active, non-expiring restriction
             // satisfies this coordination hold.
-            if (existing->restriction_type != RestrictionType::RUNTIME_COORDINATION || 
+            if (existing->restriction_type != RestrictionType::RUNTIME_COORDINATION ||
                 existing->status != RestrictionStatus::ACTIVE || existing->expires_at.has_value())
             {
                 return RestrictionRegistrationResult::AUTHORIZATION_MISMATCH;
@@ -1356,6 +1435,562 @@ RestrictionRegistrationResult RuntimeController::activateRuntimeCoordinationHold
     return restriction_registry_.registerRestriction(authorization);
 }
 
+RuntimeController::RegisteredOperationScanResult RuntimeController::scanRegisteredOperationsForUnresolved() const noexcept
+{
+    try
+    {
+        // The processing map must account for every registered Operation.
+        if (operation_processing_records_.size() != operation_registry_.size())
+        {
+            return RegisteredOperationScanResult::INVARIANT_FAILURE;
+        }
+
+        bool unresolved_operation_found = false;
+
+        // Validate every processing record against the authoritative Registry.
+        for (const auto& [operation_key, processing_record] : operation_processing_records_)
+        {
+            (void)processing_record;
+
+            if (operation_key.empty())
+            {
+                return RegisteredOperationScanResult::INVARIANT_FAILURE;
+            }
+
+            const OperationId operation_id{operation_key};
+
+            const std::optional<OperationSnapshot> snapshot = operation_registry_.getOperationSnapshot(operation_id);
+
+            if (!snapshot.has_value())
+            {
+                return RegisteredOperationScanResult::INVARIANT_FAILURE;
+            }
+
+            if (snapshot->operation_id != operation_id)
+            {
+                return RegisteredOperationScanResult::INVARIANT_FAILURE;
+            }
+
+            // Validate the lifecycle value and detect unresolved Operations.
+            switch (snapshot->lifecycle_state)
+            {
+                case LifecycleState::IDLE:
+                case LifecycleState::VALIDATING:
+                case LifecycleState::READY:
+                case LifecycleState::EXECUTING:
+                case LifecycleState::VERIFYING:
+                case LifecycleState::RECONCILING:
+                case LifecycleState::RECOVERING:
+                case LifecycleState::COMPLETED:
+                case LifecycleState::FAILED:
+                {
+                    break;
+                }
+
+                case LifecycleState::UNRESOLVED:
+                {
+                    unresolved_operation_found = true;
+                    break;
+                }
+
+                default:
+                {
+                    return RegisteredOperationScanResult::INVARIANT_FAILURE;
+                }
+            }
+        }
+
+        if (unresolved_operation_found)
+        {
+            return RegisteredOperationScanResult::UNRESOLVED_OPERATION_PRESENT;
+        }
+
+        return RegisteredOperationScanResult::CLEAR;
+    }
+    catch (...)
+    {
+        // An exception prevents us from establishing the complete
+        // authoritative Operation state. Never interpret it as CLEAR.
+        return RegisteredOperationScanResult::INVARIANT_FAILURE;
+    }
+}
+
+RuntimeController::UnresolvedOperationHoldReleaseValidationResult RuntimeController::validateUnresolvedOperationHoldRelease(
+    const RestrictionEventTransactionResolutionResult& resolution) const noexcept
+{
+    try
+    {
+        // A retained local hold must have an identity.
+        if (!unresolved_operation_hold_active_ ||
+            !unresolved_operation_restriction_id_.has_value())
+        {
+            return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+        }
+
+        // First establish that no registered Operation remains unresolved.
+        const RegisteredOperationScanResult scan_result = scanRegisteredOperationsForUnresolved();
+
+        switch (scan_result)
+        {
+            case RegisteredOperationScanResult::CLEAR:
+                break;
+
+            case RegisteredOperationScanResult::UNRESOLVED_OPERATION_PRESENT:
+                return UnresolvedOperationHoldReleaseValidationResult::DEFERRED;
+
+            case RegisteredOperationScanResult::INVARIANT_FAILURE:
+            default:
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+        }
+
+        const TimePoint assessment_time = clock_.now();
+
+        // Every retained late-resolution cooldown must be registered
+        // and independently verifiable in the Restriction Registry.
+        for (const auto& [operation_key, cooldown] : late_resolution_cooldowns_)
+        {
+            if (operation_key.empty())
+            {
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+
+            const std::optional<RestrictionSnapshot> cooldown_snapshot = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+            if (!cooldown_snapshot.has_value())
+            {
+                // A missing Registry record is temporarily acceptable only
+                // when the original cooldown registration transaction is
+                // explicitly retained and has a retryable unresolved issue.
+                if (cooldown.state != LateResolutionCooldownState::REGISTRATION_PENDING)
+                {
+                   return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+
+                const auto cooldown_transaction = std::find_if(
+                resolution.unresolved_transactions.begin(),
+                resolution.unresolved_transactions.end(),
+                [&](const RestrictionEventTransactionResolution& transaction)
+                {
+                   return transaction.restriction_id == cooldown.restriction_id;
+                });
+
+                if (cooldown_transaction == resolution.unresolved_transactions.end())
+                {
+                    return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+
+                switch (cooldown_transaction->issue)
+                {
+                    case RestrictionEventTransactionIssue::PENDING:
+                    case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                    case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                    {
+                         return UnresolvedOperationHoldReleaseValidationResult::DEFERRED;
+                    }
+
+                    case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                    case RestrictionEventTransactionIssue::INVALID_EVENT:
+                    case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                    case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                    case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                    default:
+                    {
+                        return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                    }
+                }
+            }
+
+            if (cooldown.state != LateResolutionCooldownState::REGISTERED)
+            {
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+
+            const bool metadata_matches = cooldown_snapshot->restriction_id == cooldown.restriction_id &&
+                cooldown_snapshot->restriction_type == RestrictionType::COOLDOWN &&
+                cooldown_snapshot->expires_at.has_value() &&
+                cooldown_snapshot->expires_at.value() == cooldown.expires_at &&
+                cooldown_snapshot->version != 0;
+
+            if (!metadata_matches)
+            {
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+
+            switch (cooldown_snapshot->status)
+            {
+                case RestrictionStatus::ACTIVE:
+                {
+                    // ACTIVE is valid even after the deadline if Registry
+                    // expiration assessment or its append transaction
+                    // has not yet committed.
+                    break;
+                }
+
+                case RestrictionStatus::EXPIRED:
+                {
+                    // An expiration before the retained deadline is invalid.
+                    if (assessment_time < cooldown.expires_at)
+                    {
+                        return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                    }
+
+                    break;
+                }
+
+                case RestrictionStatus::RELEASED:
+                default:
+                {
+                    return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+            }
+        }
+
+        const RestrictionId& hold_id = unresolved_operation_restriction_id_.value();
+
+        const std::optional<RestrictionSnapshot> hold_snapshot = restriction_registry_.getRestriction(hold_id);
+
+        // Locate any unresolved Registry transaction for the shared hold.
+        const auto hold_transaction = std::find_if(
+            resolution.unresolved_transactions.begin(),
+            resolution.unresolved_transactions.end(),
+            [&](const RestrictionEventTransactionResolution& transaction)
+            {
+                return transaction.restriction_id == hold_id;
+            }
+        );
+
+        if (!hold_snapshot.has_value())
+        {
+            // A missing snapshot is acceptable only while the original
+            // hold registration transaction remains pending.
+            if (unresolved_operation_hold_release_state_ != UnresolvedOperationHoldReleaseState::NOT_REQUESTED)
+            {
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+
+            if (hold_transaction == resolution.unresolved_transactions.end())
+            {
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+
+            switch (hold_transaction->issue)
+            {
+                case RestrictionEventTransactionIssue::PENDING:
+                case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                    return UnresolvedOperationHoldReleaseValidationResult::DEFERRED;
+
+                case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                case RestrictionEventTransactionIssue::INVALID_EVENT:
+                case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                default:
+                    return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+            }
+        }
+
+        // Validate the identity and non-expiring contract.
+        const bool hold_metadata_matches = hold_snapshot->restriction_id == hold_id &&
+            hold_snapshot->restriction_type == RestrictionType::UNRESOLVED_OPERATION &&
+            !hold_snapshot->expires_at.has_value() &&
+            hold_snapshot->version != 0;
+
+        if (!hold_metadata_matches)
+        {
+            return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+        }
+
+        switch (unresolved_operation_hold_release_state_)
+        {
+            case UnresolvedOperationHoldReleaseState::NOT_REQUESTED:
+            {
+                // Before release initiation, the hold must still be ACTIVE.
+                if (hold_snapshot->status != RestrictionStatus::ACTIVE || hold_transaction != resolution.unresolved_transactions.end())
+                {
+                    return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+
+                return UnresolvedOperationHoldReleaseValidationResult::READY;
+            }
+
+            case UnresolvedOperationHoldReleaseState::RELEASE_PENDING:
+            {
+                if (hold_snapshot->status == RestrictionStatus::RELEASED)
+                {
+                    // The Registry has committed the release.
+                    // The caller may now perform final confirmation/cleanup.
+                    if (hold_transaction != resolution.unresolved_transactions.end())
+                    {
+                        return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                    }
+
+                    return UnresolvedOperationHoldReleaseValidationResult::READY;
+                }
+
+                if (hold_snapshot->status != RestrictionStatus::ACTIVE || hold_transaction == resolution.unresolved_transactions.end())
+                {
+                    return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+
+                switch (hold_transaction->issue)
+                {
+                    case RestrictionEventTransactionIssue::PENDING:
+                    case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                    case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                        return UnresolvedOperationHoldReleaseValidationResult::DEFERRED;
+
+                    case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                    case RestrictionEventTransactionIssue::INVALID_EVENT:
+                    case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                    case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                    case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                    default:
+                        return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+                }
+            }
+
+            default:
+                return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+        }
+    }
+    catch (...)
+    {
+        // Any exception prevents reliable validation.
+        return UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE;
+    }
+}
+
+
+void RuntimeController::advanceUnresolvedOperationHoldRelease(const RestrictionEventTransactionResolutionResult& resolution) noexcept
+{
+    // Any failure in the release protocol activates the independent
+    // Runtime Coordination Hold. The unresolved-operation local hold
+    // remains active.
+    auto activateCoordinationFailure = [&](const char* reason) noexcept
+    {
+        try
+        {
+            (void)activateRuntimeCoordinationHold(reason);
+        }
+        catch (...)
+        {
+            // Preserve the local coordination safety latch even if
+            // Registry registration of that hold fails.
+            runtime_coordination_hold_active_ = true;
+        }
+    };
+
+    // This is the only location where the local unresolved-operation
+    // hold is cleared. It is called only after Registry confirmation.
+    auto clearConfirmedHold = [&]() noexcept
+    {
+        unresolved_operation_hold_release_expected_version_.reset();
+
+        unresolved_operation_hold_release_state_ = UnresolvedOperationHoldReleaseState::NOT_REQUESTED;
+
+        unresolved_operation_restriction_id_.reset();
+
+        // Clear the latch last.
+        unresolved_operation_hold_active_ = false;
+    };
+
+    try
+    {
+        if (!unresolved_operation_hold_active_ || !unresolved_operation_restriction_id_.has_value())
+        {
+            activateCoordinationFailure("Unresolved-operation hold release was requested without a valid retained local hold.");
+
+            return;
+        }
+
+        // Revalidate the complete release preconditions against the
+        // authoritative Operation and Restriction Registry state.
+        const UnresolvedOperationHoldReleaseValidationResult validation = validateUnresolvedOperationHoldRelease(resolution);
+
+        switch (validation)
+        {
+            case UnresolvedOperationHoldReleaseValidationResult::DEFERRED:
+            {
+                // Another Operation remains unresolved, a cooldown
+                // is not yet confirmed, or a Registry transaction
+                // still requires resolution.
+                return;
+            }
+
+            case UnresolvedOperationHoldReleaseValidationResult::INVARIANT_FAILURE:
+            {
+                activateCoordinationFailure("Unresolved-operation hold release preconditions failed invariant validation.");
+
+                return;
+            }
+
+            case UnresolvedOperationHoldReleaseValidationResult::READY:
+            {
+                break;
+            }
+
+            default:
+            {
+                activateCoordinationFailure("Unresolved-operation hold release validation returned an unrecognized result.");
+
+                return;
+            }
+        }
+
+        const RestrictionId& hold_id = unresolved_operation_restriction_id_.value();
+
+        // Path 1: Initiate the release exactly once.
+        if (unresolved_operation_hold_release_state_ == UnresolvedOperationHoldReleaseState::NOT_REQUESTED)
+        {
+            if (unresolved_operation_hold_release_expected_version_.has_value())
+            {
+                activateCoordinationFailure("Unrequested unresolved-operation hold release unexpectedly retained an authorization version.");
+
+                return;
+            }
+
+            const std::optional<RestrictionSnapshot> hold_snapshot = restriction_registry_.getRestriction(hold_id);
+
+            if (!hold_snapshot.has_value() ||
+                hold_snapshot->restriction_id != hold_id ||
+                hold_snapshot->restriction_type != RestrictionType::UNRESOLVED_OPERATION ||
+                hold_snapshot->status != RestrictionStatus::ACTIVE ||
+                hold_snapshot->expires_at.has_value() ||
+                hold_snapshot->version == 0)
+            {
+                activateCoordinationFailure("Unresolved-operation hold Registry record failed validation before release initiation.");
+
+                return;
+            }
+
+            const std::uint64_t expected_version = hold_snapshot->version;
+
+            // Retain the authorization version and pending state
+            // before invoking the Registry.
+            unresolved_operation_hold_release_expected_version_ =
+                expected_version;
+
+            unresolved_operation_hold_release_state_ = UnresolvedOperationHoldReleaseState::RELEASE_PENDING;
+
+            const std::string release_reason =
+                "All registered Operations have been checked; none remains UNRESOLVED, and all retained late-resolution cooldowns have been verified.";
+
+            RestrictionReleaseAuthorization authorization(
+                hold_id,
+                RestrictionType::UNRESOLVED_OPERATION,
+                expected_version,
+                release_reason
+            );
+
+            const RestrictionReleaseResult release_result = restriction_registry_.releaseRestriction(authorization);
+
+            switch (release_result)
+            {
+                case RestrictionReleaseResult::PENDING:
+                {
+                    // The Registry owns the original transaction.
+                    // Verify that the record remains at its prior
+                    // state and retain the authorization version.
+                    const std::optional<RestrictionSnapshot> pending_snapshot = restriction_registry_.getRestriction(hold_id);
+
+                    if (!pending_snapshot.has_value() ||
+                        pending_snapshot->restriction_id != hold_id ||
+                        pending_snapshot->restriction_type != RestrictionType::UNRESOLVED_OPERATION ||
+                        pending_snapshot->status != RestrictionStatus::ACTIVE ||
+                        pending_snapshot->expires_at.has_value() ||
+                        pending_snapshot->version != expected_version)
+                    {
+                        activateCoordinationFailure("Pending unresolved-operation hold release did not preserve the expected Registry record state.");
+                    }
+
+                    // Do not submit another release request.
+                    return;
+                }
+
+                case RestrictionReleaseResult::RELEASED:
+                {
+                    // The Registry reports immediate commitment.
+                    // Independently verify the exact resulting record.
+                    const std::optional<RestrictionSnapshot> released_snapshot = restriction_registry_.getRestriction(hold_id);
+
+                    if (expected_version == std::numeric_limits<std::uint64_t>::max() ||
+                        !released_snapshot.has_value() ||
+                        released_snapshot->restriction_id != hold_id ||
+                        released_snapshot->restriction_type != RestrictionType::UNRESOLVED_OPERATION ||
+                        released_snapshot->status != RestrictionStatus::RELEASED ||
+                        released_snapshot->expires_at.has_value() ||
+                        released_snapshot->version != expected_version + 1)
+                    {
+                        activateCoordinationFailure("Registry reported unresolved-operation hold release without the expected committed version.");
+
+                        return;
+                    }
+
+                    clearConfirmedHold();
+                    return;
+                }
+
+                default:
+                {
+                    // The release was not confirmed. Preserve both
+                    // the local hold and its retained release state.
+                    activateCoordinationFailure("Restriction Registry did not confirm unresolved-operation hold release.");
+
+                    return;
+                }
+            }
+        }
+
+        // Path 2: Confirm a previously pending release.
+        if (unresolved_operation_hold_release_state_ == UnresolvedOperationHoldReleaseState::RELEASE_PENDING)
+        {
+            if (!unresolved_operation_hold_release_expected_version_.has_value())
+            {
+                activateCoordinationFailure("Pending unresolved-operation hold release has no retained authorization version");
+
+                return;
+            }
+
+            const std::uint64_t expected_version = unresolved_operation_hold_release_expected_version_.value();
+
+            if (expected_version == std::numeric_limits<std::uint64_t>::max())
+            {
+                activateCoordinationFailure("Pending unresolved-operation hold release retained an exhausted Registry version.");
+
+                return;
+            }
+
+            // Validation returned READY for RELEASE_PENDING only
+            // when the Registry reports RELEASED and no matching
+            // transaction remains unresolved.
+            const std::optional<RestrictionSnapshot> released_snapshot = restriction_registry_.getRestriction(hold_id);
+
+            if (!released_snapshot.has_value() ||
+                released_snapshot->restriction_id != hold_id ||
+                released_snapshot->restriction_type != RestrictionType::UNRESOLVED_OPERATION ||
+                released_snapshot->status != RestrictionStatus::RELEASED ||
+                released_snapshot->expires_at.has_value() ||
+                released_snapshot->version != expected_version + 1)
+            {
+                activateCoordinationFailure("Previously pending unresolved-operation hold release failed final Registry confirmation.");
+
+                return;
+            }
+
+            clearConfirmedHold();
+            return;
+        }
+
+        activateCoordinationFailure("Unresolved-operation hold release entered an unrecognized local state.");
+    }
+    catch (...)
+    {
+        // Preserve the local unresolved-operation hold and activate
+        // the independent coordination safety latch.
+        activateCoordinationFailure("An exception occurred while advancing unresolved-operation hold release.");
+    }
+}
 
 void RuntimeController::activateUnresolvedOperationHold(const OperationId& operation_id, const AttemptId& attempt_id) noexcept
 {
@@ -2932,7 +3567,7 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
                       return result;
                }
 
-               case AttemptCreationResult::OPERATION_NOT_VALIDATING:
+               case AttemptCreationResult::OPERATION_STATE_NOT_ELIGIBLE:
                {
                      result.status = ActionProcessingStatus::OPERATION_COORDINATION_ERROR;
 
@@ -4122,7 +4757,6 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
          return true;
      };
 
-     
     // Shared verification processing for normal execution and
     // reconciliation-confirmed execution success.
     //
@@ -4362,8 +4996,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         result.verification_results.push_back(std::move(verification_result));
 
-        const verification::VerificationResult& retained_verification_result =
-            result.verification_results.back();
+        const verification::VerificationResult& retained_verification_result = result.verification_results.back();
 
         // Step 9: Update the Operation-owned attempt verification outcome.
 
@@ -4607,20 +5240,244 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         return retained_verification_result.outcome();
     };
 
-    // Shared handling for a verification MISMATCH.
-    //
-    // Used by both normal execution and reconciliation-confirmed success.
-    // A mismatch does not change the confirmed execution status.
-    //
-    // Returns true only when the Operation has been safely finalized
-    // as FAILED. Returns false when a coordination failure is recorded.
+    auto prepareApprovedRetry = [&](
+    Operation* operation,
+    const OperationId& operation_id,
+    const AttemptId& previous_attempt_id,
+    std::uint32_t previous_attempt_number,
+    const execution::ExecutionResult& execution_result,
+    execution::ExecutionOutcome expected_execution_outcome,
+    const recovery::RecoveryDecision& recovery_decision,
+    ExecutionStatus expected_previous_status,
+    std::optional<verification::VerificationOutcome> expected_verification_outcome,
+    CoordinationFailureStage failure_stage) -> std::optional<AttemptId>
+{
+    const auto fail = [&](const std::string& detail) -> std::optional<AttemptId>
+    {
+        recordCoordinationFailure(
+            operation_id,
+            previous_attempt_id,
+            failure_stage,
+            LifecycleState::RECOVERING,
+            expected_previous_status,
+            detail,
+            expected_verification_outcome
+        );
+
+        return std::nullopt;
+    };
+
+    // Step 1: Require an explicit Recovery Policy approval.
+    if (recovery_decision.decisionType() != recovery::RecoveryDecisionType::RETRY_APPROVED)
+    {
+        return fail("Retry preparation received a decision other than RETRY_APPROVED.");
+    }
+
+    // Step 2: Revalidate authoritative execution identity and safety.
+    const auto retry_safety = assessRetrySafety(execution_result, expected_execution_outcome);
+
+    if (!retry_safety.has_value() || *retry_safety != recovery::RetrySafety::SAFE || execution_result.operationId() != operation_id ||
+        execution_result.attemptId() != previous_attempt_id)
+    {
+        return fail("Retry preparation could not establish exact execution identity and confirmed retry safety.");
+    }
+
+    // Step 3: Validate the Operation and previous Attempt.
+    std::optional<OperationSnapshot> before_creation;
+
+    try
+    {
+      if (operation == nullptr)
+       {
+          return fail("Retry preparation received a null Operation.");
+       }
+
+       before_creation.emplace(operation->createSnapshot());
+    }
+    catch (...)
+   {
+          return fail("Operation snapshot failed before retry Attempt creation.");
+   }
+
+   if (before_creation->operation_id != operation_id ||
+       before_creation->lifecycle_state != LifecycleState::RECOVERING ||
+       before_creation->attempts.empty())
+  {
+         return fail("Operation identity, lifecycle, or Attempt history is invalid before retry creation.");
+  }
+
+  const std::size_t previous_attempt_count = before_creation->attempts.size();
+
+  const ExecutionAttemptSnapshot& previous_attempt = before_creation->attempts.back();
+
+    if (previous_attempt.operation_id != operation_id ||
+        previous_attempt.attempt_id != previous_attempt_id ||
+        previous_attempt.attempt_number != previous_attempt_number ||
+        previous_attempt.status != expected_previous_status ||
+        previous_attempt.verification_outcome != expected_verification_outcome)
+    {
+        return fail("The latest retained Attempt does not match the expected retry evidence.");
+    }
+
+    // Step 4: Check Attempt-number capacity before deriving the next number.
+    constexpr std::uint32_t maximum_attempt_number = std::numeric_limits<std::uint32_t>::max();
+
+    if (previous_attempt_count >= static_cast<std::size_t>(maximum_attempt_number))
+    {
+        return fail("Retry Attempt-number capacity is exhausted.");
+    }
+
+    const std::uint32_t expected_new_attempt_number = static_cast<std::uint32_t>(previous_attempt_count) + 1U;
+
+    // Step 5: Obtain a fresh Attempt identity.
+    std::optional<AttemptId> new_attempt_id;
+
+    try
+    {
+        new_attempt_id.emplace(identifier_provider_.nextAttemptId());
+    }
+    catch (...)
+    {
+        return fail("IdentifierProvider failed to generate a retry AttemptId.");
+    }
+
+    // Step 6: Runtime authorizes Operation-owned Attempt creation.
+    AttemptCreationResult creation_result{};
+
+    try
+    {
+        AttemptCreationAuthorization authorization{
+            operation_id,
+            *new_attempt_id,
+            LifecycleState::RECOVERING,
+            previous_attempt_count
+        };
+
+        creation_result = operation->tryCreateAttempt(authorization);
+    }
+    catch (...)
+    {
+        return fail("Retry Attempt creation threw an exception.");
+    }
+
+    if (creation_result != AttemptCreationResult::CREATED)
+    {
+        return fail("Operation rejected Runtime-authorized retry Attempt creation.");
+    }
+
+    // Step 7: Verify the newly retained Attempt before changing lifecycle.
+    std::optional<OperationSnapshot> after_creation;
+
+    try
+    {
+       after_creation.emplace(operation->createSnapshot());
+    }
+    catch (...)
+    {
+        return fail("Operation snapshot failed after retry Attempt creation.");
+    }
+
+    if (after_creation->operation_id != operation_id ||
+        after_creation->lifecycle_state != LifecycleState::RECOVERING ||
+        after_creation->attempts.size() != previous_attempt_count + 1U)
+    {
+        return fail("Retry Attempt creation postcondition failed.");
+    }
+
+    const ExecutionAttemptSnapshot& new_attempt = after_creation->attempts.back();
+
+    if (new_attempt.operation_id != operation_id ||
+        new_attempt.attempt_id != *new_attempt_id ||
+        new_attempt.attempt_number != expected_new_attempt_number ||
+        new_attempt.status != ExecutionStatus::NOT_STARTED ||
+        new_attempt.verification_outcome.has_value())
+    {
+        return fail("New retry Attempt identity or initial state is inconsistent.");
+    }
+
+    // Step 8: Runtime authorizes RECOVERING -> READY.
+    LifecycleTransitionResult transition_result{};
+
+    try
+    {
+        LifecycleAuthorization authorization{
+            operation_id,
+            LifecycleState::RECOVERING,
+            LifecycleState::READY
+        };
+
+        transition_result = operation->tryTransitionLifecycleState(authorization);
+    }
+    catch (...)
+    {
+        return fail("Lifecycle transition threw after retry Attempt creation.");
+    }
+
+    if (transition_result != LifecycleTransitionResult::TRANSITIONED)
+    {
+        return fail("Operation could not transition from RECOVERING to READY after retry Attempt creation.");
+    }
+
+    // Step 9: Verify the complete retry-preparation postcondition.
+    std::optional<OperationSnapshot> final_snapshot;
+
+    try
+    {
+        final_snapshot.emplace(operation->createSnapshot());
+    }
+    catch (...)
+    {
+        return fail("Final Operation snapshot failed after retry preparation.");
+    }
+
+    if (final_snapshot->operation_id != operation_id ||
+        final_snapshot->lifecycle_state != LifecycleState::READY ||
+        final_snapshot->attempts.size() != previous_attempt_count + 1U)
+    {
+        return fail("Final retry-preparation lifecycle or Attempt-count postcondition failed.");
+    }
+
+    const ExecutionAttemptSnapshot& final_attempt = final_snapshot->attempts.back();
+
+    if (final_attempt.operation_id != operation_id ||
+        final_attempt.attempt_id != *new_attempt_id ||
+        final_attempt.attempt_number != expected_new_attempt_number ||
+        final_attempt.status != ExecutionStatus::NOT_STARTED ||
+        final_attempt.verification_outcome.has_value())
+    {
+        return fail("Final retry Attempt postcondition failed.");
+    }
+
+    return new_attempt_id;
+};
+
+
+    enum class MismatchRecoveryProcessingResult
+    {
+        FAILED_FINALIZED,
+        RETRY_PREPARED,
+        COORDINATION_FAILURE
+    };
+
+// Shared handling for a verification MISMATCH.
+//
+// Used by both normal execution and reconciliation-confirmed success.
+// A mismatch does not change the confirmed execution status.
+//
+// Returns:
+// - FAILED_FINALIZED when Recovery Policy rejects retry and the
+//   Operation is safely finalized as FAILED.
+// - RETRY_PREPARED when an approved retry Attempt has been created
+//   and the Operation has transitioned to READY.
+// - COORDINATION_FAILURE when a required validation or operation fails.
 
     auto processMismatchRecovery = [&](
-        Operation* operation,
-        const OperationId& operation_id,
-        const AttemptId& attempt_id,
-        std::uint32_t attempt_number,
-        bool reconciliation_target_expected ) -> bool
+         Operation* operation,
+         const OperationId& operation_id,
+         const AttemptId& attempt_id,
+         std::uint32_t attempt_number,
+         const execution::ExecutionResult& execution_result,
+         bool reconciliation_target_expected) -> MismatchRecoveryProcessingResult
     {
         const CoordinationFailureStage failure_stage = CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION;
 
@@ -4632,10 +5489,26 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Mismatch recovery received a null Operation.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.1: Validate Operation identity and lifecycle.
+        const auto retry_safety = assessRetrySafety(execution_result, execution::ExecutionOutcome::CONFIRMED_SUCCESS);
+
+        if (!retry_safety.has_value() || execution_result.operationId() != operation_id || execution_result.attemptId() != attempt_id)
+        {
+            recordCoordinationFailure(
+                       operation_id,
+                       attempt_id,
+                       failure_stage,
+                       LifecycleState::VERIFYING,
+                       ExecutionStatus::SUCCEEDED,
+                       "Mismatch recovery could not validate the exact execution result or establish retry safety.",
+                       verification::VerificationOutcome::MISMATCH);
+
+              return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+        }
+
+        // Validate Operation identity and lifecycle.
 
         const auto operation_identity = invokeOperation([&]()
         {
@@ -4647,7 +5520,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!operation_identity.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*operation_identity != operation_id)
@@ -4658,7 +5531,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Mismatch recovery found an Operation identity mismatch.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         const auto lifecycle = invokeOperation([&]()
@@ -4671,7 +5544,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!lifecycle.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*lifecycle != LifecycleState::VERIFYING)
@@ -4682,10 +5555,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Mismatch recovery requires the Operation to be in VERIFYING.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.2: Validate the exact Attempt and retained MISMATCH.
+        // Validate the exact Attempt and retained MISMATCH.
 
         const auto attempt_result = invokeOperation([&]()
         {
@@ -4697,7 +5570,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!attempt_result.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (!attempt_result->has_value())
@@ -4708,7 +5581,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Mismatch recovery could not find the exact Attempt.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         const ExecutionAttemptSnapshot& attempt_snapshot = **attempt_result;
@@ -4727,7 +5600,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Mismatch recovery found an inconsistent Attempt identity, status, or verification outcome.",
                 attempt_snapshot.verification_outcome);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         // A reconciliation-triggered mismatch must still own the exact
@@ -4747,11 +5620,11 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     "Mismatch recovery could not validate the exact reconciliation target.",
                     verification::VerificationOutcome::MISMATCH);
 
-                return false;
+                return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
             }
         }
 
-        // Step A6.5.3: Transition VERIFYING -> RECOVERING.
+        // Transition VERIFYING -> RECOVERING.
         //
         // The Attempt remains SUCCEEDED with verification outcome MISMATCH.
 
@@ -4770,7 +5643,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!recovering_transition.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*recovering_transition != LifecycleTransitionResult::TRANSITIONED)
@@ -4781,7 +5654,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Operation could not transition from VERIFYING to RECOVERING after MISMATCH.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         const auto recovering_state = invokeOperation([&]()
@@ -4794,7 +5667,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!recovering_state.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*recovering_state != LifecycleState::RECOVERING)
@@ -4805,10 +5678,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Lifecycle postcondition failed after entering RECOVERING.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.4: Evaluate the mismatch through Recovery Policy.
+        //Evaluate the mismatch through Recovery Policy.
 
         const auto attempts_used = invokeOperation([&]()
         {
@@ -4820,7 +5693,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!attempts_used.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*attempts_used == 0 || *attempts_used != static_cast<std::size_t>(attempt_number))
@@ -4831,7 +5704,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Operation attempt count is inconsistent with the mismatched Attempt.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         std::optional<recovery::RecoveryDecision> recovery_decision;
@@ -4840,7 +5713,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         {
             const recovery::RecoveryDecisionContext recovery_context{
                 recovery::RecoveryFailureClass::OUTCOME_MISMATCH,
-                recovery::RetrySafety::NOT_ESTABLISHED,
+                *retry_safety,
                 static_cast<std::uint32_t>(*attempts_used)};
 
             recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
@@ -4853,7 +5726,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 std::string("RecoveryPolicy::evaluate() threw during mismatch recovery: ") + exception.what(),
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
         catch (...)
         {
@@ -4863,21 +5736,87 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "RecoveryPolicy::evaluate() threw an unknown exception during mismatch recovery.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
-        {
+         if (!recovery_decision.has_value())
+         {
             recordCoordinationFailure(
-                operation_id, attempt_id, failure_stage,
-                LifecycleState::RECOVERING, ExecutionStatus::SUCCEEDED,
-                "Recovery Policy did not reject retry despite retry safety being NOT_ESTABLISHED.",
-                verification::VerificationOutcome::MISMATCH);
+                   operation_id,
+                   attempt_id,
+                   failure_stage,
+                   LifecycleState::RECOVERING,
+                   ExecutionStatus::SUCCEEDED,
+                   "Recovery Policy returned no decision during mismatch recovery.",
+                   verification::VerificationOutcome::MISMATCH
+         );
 
-            return false;
+             return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+         }
+
+         if (recovery_decision->decisionType() == recovery::RecoveryDecisionType::RETRY_APPROVED)
+         {
+            const auto new_attempt_id = prepareApprovedRetry(
+                    operation,
+                    operation_id,
+                    attempt_id,
+                    attempt_number,
+                    execution_result,
+                    execution::ExecutionOutcome::CONFIRMED_SUCCESS,
+                    *recovery_decision,
+                    ExecutionStatus::SUCCEEDED,
+                    verification::VerificationOutcome::MISMATCH,
+                    failure_stage);
+
+        if (!new_attempt_id.has_value())
+        {
+              return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.5: Finalize the Operation as FAILED.
+        // Retire the previous reconciliation target only after
+        // the new Attempt has been successfully prepared.
+        if (reconciliation_target_expected)
+        {
+            const auto record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+            if (record_iterator == operation_processing_records_.end() ||
+                !record_iterator->second.reconciliation_attempt_id.has_value() ||
+                *record_iterator->second.reconciliation_attempt_id != attempt_id)
+            {
+                recordCoordinationFailure(
+                     operation_id,
+                     attempt_id,
+                     failure_stage,
+                     LifecycleState::READY,
+                     ExecutionStatus::NOT_STARTED,
+                     "Approved retry could not retire the exact previous reconciliation target.",
+                     std::nullopt);
+
+               return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+            }
+
+            record_iterator->second.reconciliation_attempt_id.reset();
+        }
+
+        return MismatchRecoveryProcessingResult::RETRY_PREPARED;
+      }
+
+      if (recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+      {
+         recordCoordinationFailure(
+               operation_id,
+               attempt_id,
+               failure_stage,
+               LifecycleState::RECOVERING,
+               ExecutionStatus::SUCCEEDED,
+               "Recovery Policy returned an unrecognized decision during mismatch recovery.",
+               verification::VerificationOutcome::MISMATCH);
+
+         return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+      }
+
+
+        // Finalize the Operation as FAILED.
         //
         // Do not change the Attempt's SUCCEEDED execution status.
         // Do not create another Attempt.
@@ -4900,7 +5839,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!failed_transition.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (*failed_transition != LifecycleTransitionResult::TRANSITIONED)
@@ -4911,10 +5850,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Operation could not transition from RECOVERING to FAILED after MISMATCH.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.6: Validate the terminal Operation and unchanged Attempt.
+        //  Validate the terminal Operation and unchanged Attempt.
 
         const auto terminal_snapshot = invokeOperation([&]()
         {
@@ -4926,7 +5865,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!terminal_snapshot.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (terminal_snapshot->operation_id != operation_id ||
@@ -4942,7 +5881,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Terminal Operation postcondition failed after mismatch recovery.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         const auto terminal_attempt_result = invokeOperation([&]()
@@ -4955,7 +5894,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         if (!terminal_attempt_result.has_value())
         {
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         if (!terminal_attempt_result->has_value())
@@ -4966,7 +5905,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Terminal Attempt lookup returned no Attempt after mismatch recovery.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
         const ExecutionAttemptSnapshot& terminal_attempt = **terminal_attempt_result;
@@ -4984,10 +5923,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 "Attempt postcondition failed: confirmed execution success or MISMATCH was not preserved.",
                 verification::VerificationOutcome::MISMATCH);
 
-            return false;
+            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
         }
 
-        // Step A6.5.7: Retire the reconciliation target when applicable.
+        //  Retire the reconciliation target when applicable.
 
         if (reconciliation_target_expected)
         {
@@ -5003,13 +5942,13 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     "Terminal mismatched Operation could not retire its exact reconciliation target.",
                     verification::VerificationOutcome::MISMATCH);
 
-                return false;
+                return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
             }
 
             record_iterator->second.reconciliation_attempt_id.reset();
         }
 
-        return true;
+        return MismatchRecoveryProcessingResult::FAILED_FINALIZED;
     };
 
     // Step 1: Validate the consistency of the ordered barrier index
@@ -5510,6 +6449,31 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
     if (!advanceLateResolutionCooldowns(result.restriction_resolution_result.value()))
     {
         return result;
+    }
+
+    // A cooldown registration retry may have created a new
+    // Registry transaction after the first resolution snapshot.
+    // Refresh Registry transactions so the release validator
+    // receives the current transaction state.
+    if (!late_resolution_cooldowns_.empty())
+    {
+        try
+        {
+            result.restriction_resolution_result.emplace(restriction_registry_.resolvePendingEventTransactions());
+        }
+        catch (...)
+        {
+            // Registry transaction state is not established.
+            // Do not proceed to hold release or execution dispatch.
+            return result;
+        }
+
+        // Synchronize each retained cooldown record with the
+        // refreshed Registry snapshot and authoritative records.
+        if (!advanceLateResolutionCooldowns(result.restriction_resolution_result.value()))
+        {
+            return result;
+        }
     }
 
     // Step 3.2: Refresh completion states for pending barriers.
@@ -6578,7 +7542,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
             case recovery::ReconciliationDisposition::CONFIRMED_SUCCESS:
             {
-                // Step A6.3.1: Retrieve the authoritative execution evidence.
+                //Retrieve the authoritative execution evidence.
 
                 if (!execution_result.has_value())
                 {
@@ -6599,7 +7563,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
                 const AttemptId& attempt_id = retained_reconciliation.attempt_id;
 
-                // Step A6.3.2: Re-fetch the registered Operation.
+                //Re-fetch the registered Operation.
 
                 Operation* operation = nullptr;
 
@@ -6646,7 +7610,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.3: Validate the registered Operation identity.
+                //Validate the registered Operation identity.
 
                 const auto operation_identity_result = invokeOperation([&]()
                 {
@@ -6676,7 +7640,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.4: Validate the current lifecycle state.
+                //Validate the current lifecycle state.
 
                 const auto lifecycle_result = invokeOperation([&]()
                 {
@@ -6706,7 +7670,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.5: Retrieve and validate the exact Attempt.
+                //  Retrieve and validate the exact Attempt.
 
                 const auto attempt_result = invokeOperation([&]()
                 {
@@ -6754,7 +7718,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.6: Determine which reconciliation path applies.
+                //Determine which reconciliation path applies.
 
                 const bool execution_candidate =
                     (candidate_attempt.status == ExecutionStatus::PENDING ||
@@ -6787,7 +7751,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
                 const std::optional<verification::VerificationOutcome>previous_verification_outcome = candidate_attempt.verification_outcome;
 
-                // Step A6.3.7: For an execution candidate, retain SUCCEEDED.
+                //For an execution candidate, retain SUCCEEDED.
                 //
                 // A verification candidate is already SUCCEEDED. Its
                 // execution status must not be modified.
@@ -6831,7 +7795,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     }
                 }
 
-                // Step A6.3.8: Validate the retained SUCCEEDED status.
+                //Validate the retained SUCCEEDED status.
 
                 const auto updated_attempt_result = invokeOperation([&]()
                 {
@@ -6882,7 +7846,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.9: Transition RECONCILING -> VERIFYING.
+                //Transition RECONCILING -> VERIFYING.
 
                 LifecycleAuthorization verifying_authorization{
                     operation_id,
@@ -6920,7 +7884,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.10: Validate the VERIFYING lifecycle postcondition.
+                // Validate the VERIFYING lifecycle postcondition.
 
                 const auto resulting_lifecycle_result = invokeOperation([&]()
                 {
@@ -6951,7 +7915,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.11: Invoke the shared verification processor.
+                // Invoke the shared verification processor.
                 //
                 // For execution candidates, the previous verification
                 // outcome is empty.
@@ -6974,21 +7938,23 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // Step A6.3.12: Retire the reconciliation target only
+                // Retire the reconciliation target only
                 // when verification has definitively completed.
                 //
                 // UNABLE_TO_VERIFY and ERROR retain their target inside
-                // the shared verification processor. MISMATCH is handled
-                // by A6.5.
+                // the shared verification processor.
 
                 if (*verification_outcome == verification::VerificationOutcome::MISMATCH)
                 {
-                     if (!processMismatchRecovery(
+                     const auto mismatch_result = processMismatchRecovery(
                                        operation,
                                        operation_id,
                                        attempt_id,
                                        attempt_number,
-                                       true))
+                                       *execution_result,
+                                       true);
+
+                     if (mismatch_result == MismatchRecoveryProcessingResult::COORDINATION_FAILURE)
                      {
                        return result;
                      }
@@ -7026,7 +7992,35 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                const OperationId& operation_id = retained_reconciliation.operation_id;
                const AttemptId& attempt_id = retained_reconciliation.attempt_id;
 
-               // Step A6.4.1: Retrieve the registered Operation.
+               if (!execution_result.has_value())
+               {
+                   recordCoordinationFailure(
+                         operation_id,
+                         attempt_id,
+                         CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                         LifecycleState::RECONCILING,
+                         std::nullopt,
+                         "CONFIRMED_FAILURE has no authoritative ExecutionResult.");
+
+                   return result;
+               }
+
+               const auto retry_safety = assessRetrySafety(*execution_result, execution::ExecutionOutcome::CONFIRMED_FAILURE);
+
+               if (!retry_safety.has_value() || execution_result->operationId() != operation_id || execution_result->attemptId() != attempt_id)
+               {
+                    recordCoordinationFailure(
+                          operation_id,
+                          attempt_id,
+                          CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                          LifecycleState::RECONCILING,
+                          std::nullopt,
+                          "CONFIRMED_FAILURE could not establish retry safety from its exact ExecutionResult.");
+
+                   return result;
+               }
+
+               //Retrieve the registered Operation.
 
                Operation* operation = nullptr;
 
@@ -7073,7 +8067,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                       return result;
              }
 
-            // Step A6.4.2: Validate Operation identity and lifecycle.
+            //Validate Operation identity and lifecycle.
 
             const auto operation_identity = invokeOperation([&]()
             {
@@ -7131,7 +8125,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
             }
 
-           // Step A6.4.3: Retrieve and validate the exact Attempt.
+           // Retrieve and validate the exact Attempt.
 
            const auto attempt_result = invokeOperation([&]()
            {
@@ -7177,7 +8171,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
               }
 
-             // Step A6.4.4: Classify the reconciliation candidate.
+             //Classify the reconciliation candidate.
 
              const bool execution_candidate = (candidate_attempt.status == ExecutionStatus::PENDING || candidate_attempt.status == ExecutionStatus::UNKNOWN) &&
              !candidate_attempt.verification_outcome.has_value();
@@ -7238,7 +8232,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
               const std::uint32_t attempt_number = candidate_attempt.attempt_number;
 
-              // Step A6.4.5: Retain the confirmed execution failure.
+              //Retain the confirmed execution failure.
 
               AttemptStatusUpdateAuthorization attempt_authorization{operation_id, attempt_id, candidate_attempt.status, ExecutionStatus::FAILED};
 
@@ -7294,7 +8288,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                        return result;
               }
 
-             // Step A6.4.6: Mark verification as NOT_APPLICABLE.
+             // Mark verification as NOT_APPLICABLE.
              //
              // Execution was confirmed unsuccessful; therefore the expected
              // outcome must not be treated as a verification mismatch.
@@ -7359,7 +8353,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                      return result;
               }
 
-             // Step A6.4.7: Transition RECONCILING -> RECOVERING.
+             //Transition RECONCILING -> RECOVERING.
 
              LifecycleAuthorization recovering_authorization{
                              operation_id,
@@ -7416,10 +8410,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                         return result;
               }
 
-              // Step A6.4.8: Evaluate the confirmed failure through Recovery Policy.
-              //
-              // Retry safety is NOT_ESTABLISHED because the current ActionIntent
-              // and ValidatedAction models provide no retry-safety evidence.
+              // Evaluate the confirmed failure through Recovery Policy.
+              // Retry safety is derived from the authoritative ExecutionResult.
+              // The current Runtime path requires Recovery Policy to reject retry;
+             // approved-retry execution is not implemented yet.
 
               const auto attempts_used = invokeOperation([&]()
               {
@@ -7452,7 +8446,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                {
                       const recovery::RecoveryDecisionContext recovery_context{
                             recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
-                            recovery::RetrySafety::NOT_ESTABLISHED,
+                            *retry_safety,
                             static_cast<std::uint32_t>(*attempts_used) };
 
                       recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
@@ -7487,18 +8481,18 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
               if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
               {
                       recordCoordinationFailure(
-                              operation_id,
-                              attempt_id,
-                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                              LifecycleState::RECOVERING,
-                              ExecutionStatus::FAILED,
-                              "Recovery Policy did not reject retry despite retry safety being NOT_ESTABLISHED.",
-                              verification::VerificationOutcome::NOT_APPLICABLE);
+                             operation_id,
+                             attempt_id,
+                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                             LifecycleState::RECOVERING,
+                             ExecutionStatus::FAILED,
+                             "The current confirmed-failure recovery path requires Recovery Policy to reject retry.",
+                             verification::VerificationOutcome::NOT_APPLICABLE);
 
                       return result;
-              }
+               }
 
-             // Step A6.4.9: Retry is rejected. Finalize the Operation as FAILED.
+             // Retry is rejected. Finalize the Operation as FAILED.
              //
              // No new Attempt is created. The existing logical Operation and
              // its confirmed failed Attempt remain available for inspection.
@@ -7564,9 +8558,10 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                  return result;
             }
 
-            // Step A6.4.10: Retire the exact reconciliation target.
-            // The Operation is terminal; its processing record is retained
-            // for the later terminal-record cleanup path.
+            // Retire the exact reconciliation target.
+            // The Operation is terminal, but its processing record remains
+            // retained for the lifetime of the registered Operation.
+            // Only the active reconciliation target is retired.
 
             const auto final_record_iterator = operation_processing_records_.find(operation_id.getValue());
 
@@ -7607,7 +8602,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 const OperationId& operation_id = retained_reconciliation.operation_id;
                 const AttemptId& attempt_id = retained_reconciliation.attempt_id;
 
-                // A7.1.1: Validate the retained processing record and exact target.
+                //Validate the retained processing record and exact target.
 
                 const auto processing_record_iterator = operation_processing_records_.find(operation_id.getValue());
 
@@ -7627,7 +8622,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.2: Retrieve the registered Operation.
+                //Retrieve the registered Operation.
 
                 Operation* operation = nullptr;
 
@@ -7674,7 +8669,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.3: Validate Operation identity and lifecycle.
+                //Validate Operation identity and lifecycle.
 
                 const auto operation_identity_result = invokeOperation([&]()
                 {
@@ -7730,7 +8725,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.4: Retrieve and classify the exact Attempt.
+                //Retrieve and classify the exact Attempt.
 
                 const auto attempt_result = invokeOperation([&]()
                 {
@@ -7826,7 +8821,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.5: Activate or retain the unresolved-operation hold.
+                // Activate or retain the unresolved-operation hold.
                 //
                 // PENDING did not require this hold while bounded
                 // reconciliation was available. Once the limits are
@@ -7837,7 +8832,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
                 activateUnresolvedOperationHold(operation_id, attempt_id);
 
-                // A7.1.6: Transition RECONCILING -> UNRESOLVED.
+                //Transition RECONCILING -> UNRESOLVED.
 
                 LifecycleAuthorization unresolved_authorization{
                     operation_id,
@@ -7873,7 +8868,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.7: Validate the lifecycle postcondition.
+                // Validate the lifecycle postcondition.
 
                 const auto resulting_lifecycle = invokeOperation([&]()
                 {
@@ -7903,7 +8898,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.8: Validate that the exact Attempt remains unchanged.
+                // Validate that the exact Attempt remains unchanged.
 
                 const auto retained_attempt_result = invokeOperation([&]()
                 {
@@ -7953,7 +8948,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     return result;
                 }
 
-                // A7.1.9: Stop automatic reconciliation but preserve
+                // Stop automatic reconciliation but preserve
                 // the exact target and processing record for late resolution.
                 //
                 // Do not reset reconciliation_attempt_id.
@@ -7997,6 +8992,29 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         }
     }
 
+    // Step 5.2: Advance release of the shared unresolved-operation hold.
+    //
+    // All registered Operations have been reconciled above.
+    // Release is attempted only after the Registry snapshot and
+    // retained cooldown state have been refreshed.
+    if (unresolved_operation_hold_active_)
+    {
+        if (!result.restriction_resolution_result.has_value())
+        {
+            // Registry resolution evidence is unavailable.
+            // Fail closed and do not enter execution dispatch.
+            return result;
+        }
+
+        advanceUnresolvedOperationHoldRelease(result.restriction_resolution_result.value());
+
+        // A release-protocol failure activates the independent
+        // Runtime Coordination Hold. Stop this advancement.
+        if (runtime_coordination_hold_active_)
+        {
+            return result;
+        }
+    }
 
     // Step 6: Process confirmed barriers in deterministic order.
     //
@@ -8948,12 +9966,15 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
             if (*verification_outcome == verification::VerificationOutcome::MISMATCH)
             {
-                 if (!processMismatchRecovery(
+                 const auto mismatch_result = processMismatchRecovery(
                                     operation,
                                     operation_id,
                                     attempt_id,
                                     attempt_number,
-                                    false))
+                                    retained_execution_result,
+                                    false);
+
+                 if (mismatch_result == MismatchRecoveryProcessingResult::COORDINATION_FAILURE)
                  {
                      return result;
                  }

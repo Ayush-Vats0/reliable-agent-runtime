@@ -125,6 +125,26 @@ private:
         LateResolutionCooldownState state{LateResolutionCooldownState::REGISTRATION_REQUIRED};
     };
 
+    enum class UnresolvedOperationHoldReleaseState
+    {
+         NOT_REQUESTED,
+         RELEASE_PENDING
+    };
+
+    enum class RegisteredOperationScanResult
+    {
+         CLEAR,
+         UNRESOLVED_OPERATION_PRESENT,
+         INVARIANT_FAILURE
+    };
+
+    enum class UnresolvedOperationHoldReleaseValidationResult
+    {
+         READY,
+         DEFERRED,
+         INVARIANT_FAILURE
+    };
+
     [[nodiscard]]
     LateResolutionValidation validateLateResolutionUpdate(const execution::AuthoritativeExecutionUpdate& update) const;
 
@@ -133,6 +153,12 @@ private:
 
     [[nodiscard]]
     bool advanceLateResolutionCooldowns(const RestrictionEventTransactionResolutionResult& resolution);
+
+    [[nodiscard]]
+    RegisteredOperationScanResult scanRegisteredOperationsForUnresolved() const noexcept;
+
+    [[nodiscard]]
+    UnresolvedOperationHoldReleaseValidationResult validateUnresolvedOperationHoldRelease(const RestrictionEventTransactionResolutionResult& resolution) const noexcept;
 
     std::shared_ptr<const environment::EnvironmentIntegration> environment_integration_;
     IEventLoggerRuntimeService& event_logger_service_;
@@ -149,6 +175,8 @@ private:
     std::map<std::string, OperationProcessingRecord> operation_processing_records_;
     bool runtime_coordination_hold_active_{false};
     std::optional<RestrictionId> runtime_coordination_restriction_id_{};
+    UnresolvedOperationHoldReleaseState unresolved_operation_hold_release_state_{UnresolvedOperationHoldReleaseState::NOT_REQUESTED};
+    std::optional<std::uint64_t> unresolved_operation_hold_release_expected_version_{};
     bool unresolved_operation_hold_active_{false};
     std::optional<RestrictionId> unresolved_operation_restriction_id_{};
     std::map<std::string, PendingLateResolutionWarning> pending_late_resolution_warnings_;
@@ -164,6 +192,8 @@ private:
     RestrictionRegistrationResult activateRuntimeCoordinationHold(const std::string& reason);
 
     void activateUnresolvedOperationHold(const OperationId& operation_id, const AttemptId& attempt_id) noexcept;
+
+    void advanceUnresolvedOperationHoldRelease(const RestrictionEventTransactionResolutionResult& resolution) noexcept;
 };
 
 } // namespace runtime

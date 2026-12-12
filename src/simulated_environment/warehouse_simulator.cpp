@@ -172,6 +172,15 @@ std::optional<WarehouseSimulator::Quantity> WarehouseSimulator::locationCapacity
 
 WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActionPayload& action)
 {
+
+    using runtime::execution::ExecutionEffectDisposition;
+
+    constexpr auto NO_EFFECT = ExecutionEffectDisposition::NO_EFFECT_CONFIRMED;
+
+    constexpr auto EFFECT_OCCURRED = ExecutionEffectDisposition::EFFECT_CONFIRMED;
+
+    constexpr auto EFFECT_UNKNOWN = ExecutionEffectDisposition::EFFECT_UNKNOWN;
+
     switch (action.actionType())
     {
         case WarehouseActionType::INSPECT_INVENTORY:
@@ -180,17 +189,17 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (inspect == nullptr)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (!hasSku(inspect->skuId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             if (!hasLocation(inspect->locationId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             const auto quantity = inventoryQuantity(inspect->skuId(), inspect->locationId());
@@ -201,12 +210,12 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (!quantity.has_value() || !occupancy.has_value() || !capacity.has_value() || *occupancy > *capacity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             auto evidence = std::make_shared<const WarehouseInventoryEvidence>(inspect->skuId(), inspect->locationId(), *quantity);
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence), NO_EFFECT};
         }
 
         case WarehouseActionType::RECEIVE_STOCK:
@@ -215,22 +224,22 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (receive == nullptr)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (receive->quantity() == 0)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (!hasSku(receive->skuId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             if (!hasLocation(receive->locationId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             const auto occupancy = locationOccupancy(receive->locationId());
@@ -241,17 +250,17 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (!occupancy.has_value() || !capacity.has_value() || !current_quantity.has_value() || *occupancy > *capacity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             if (receive->quantity() > *capacity - *occupancy)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED, {}, NO_EFFECT};
             }
 
             if (receive->quantity() > std::numeric_limits<Quantity>::max() - *current_quantity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             const Quantity resulting_quantity = *current_quantity + receive->quantity();
@@ -268,7 +277,7 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             location_occupancy_.at(receive->locationId()) += receive->quantity();
 
-            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
+            return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence), EFFECT_OCCURRED};
         }
 
         case WarehouseActionType::PICK_STOCK:
@@ -277,22 +286,22 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (pick == nullptr)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (pick->quantity() == 0)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (!hasSku(pick->skuId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             if (!hasLocation(pick->locationId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             const auto current_quantity = inventoryQuantity(pick->skuId(), pick->locationId());
@@ -303,17 +312,17 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (!current_quantity.has_value() || !occupancy.has_value() || !capacity.has_value() || *occupancy > *capacity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             if (*current_quantity < pick->quantity())
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK, {}, NO_EFFECT};
             }
 
             if (*occupancy < pick->quantity())
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             const Quantity resulting_quantity = *current_quantity - pick->quantity();
@@ -328,7 +337,7 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             location_occupancy_.at(pick->locationId()) -= pick->quantity();
 
-            return WarehouseSimulationResult{ WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
+            return WarehouseSimulationResult{ WarehouseSimulationStatus::SUCCEEDED, std::move(evidence), EFFECT_OCCURRED};
         }
 
         case WarehouseActionType::TRANSFER_STOCK:
@@ -337,22 +346,22 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
             if (transfer == nullptr)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (transfer->quantity() == 0 || transfer->sourceLocationId() == transfer->destinationLocationId())
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
             }
 
             if (!hasSku(transfer->skuId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::SKU_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             if (!hasLocation(transfer->sourceLocationId()) || !hasLocation(transfer->destinationLocationId()))
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::LOCATION_NOT_REGISTERED, {}, NO_EFFECT};
             }
 
             const auto source_quantity = inventoryQuantity(transfer->skuId(), transfer->sourceLocationId());
@@ -371,32 +380,32 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
                 || !destination_quantity.has_value() || !source_capacity.has_value() || *source_occupancy > *source_capacity
                 || *destination_occupancy > *destination_capacity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             if (*source_quantity < transfer->quantity())
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::INSUFFICIENT_STOCK, {}, NO_EFFECT};
             }
 
             if (*source_occupancy < transfer->quantity())
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             if (transfer->quantity() > *destination_capacity - *destination_occupancy)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::CAPACITY_EXCEEDED, {}, NO_EFFECT};
             }
 
             if (transfer->quantity() > std::numeric_limits<Quantity>::max() - *destination_quantity)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             if (transfer->quantity() > std::numeric_limits<Quantity>::max() - *destination_occupancy)
             {
-                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT};
+                return WarehouseSimulationResult{WarehouseSimulationStatus::STATE_INCONSISTENT, {}, EFFECT_UNKNOWN};
             }
 
             const Quantity resulting_source_quantity = *source_quantity - transfer->quantity();
@@ -425,11 +434,11 @@ WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActio
 
            location_occupancy_.at(transfer->destinationLocationId()) += transfer->quantity();
 
-           return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence)};
+           return WarehouseSimulationResult{WarehouseSimulationStatus::SUCCEEDED, std::move(evidence), EFFECT_OCCURRED};
         }
     }
 
-    return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION};
+    return WarehouseSimulationResult{WarehouseSimulationStatus::INVALID_ACTION, {}, NO_EFFECT};
 }
 
 } // namespace runtime::warehouse

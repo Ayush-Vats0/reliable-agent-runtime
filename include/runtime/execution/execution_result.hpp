@@ -2,9 +2,11 @@
 
 #include <memory>
 #include <utility>
+
 #include "runtime/operation/operation_id.hpp"
 #include "runtime/operation/attempt_id.hpp"
 #include "runtime/execution/execution_outcome.hpp"
+#include "runtime/execution/execution_effect_disposition.hpp"
 #include "runtime/execution/execution_evidence.hpp"
 
 namespace runtime::execution
@@ -13,9 +15,17 @@ namespace runtime::execution
 class ExecutionResult final
 {
 public:
-    ExecutionResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id, ExecutionOutcome outcome,
-        std::shared_ptr<const ExecutionEvidence> evidence = {})
-        : operation_id_(operation_id), attempt_id_(attempt_id), outcome_(outcome), evidence_(std::move(evidence))
+    ExecutionResult(
+        const runtime::OperationId& operation_id,
+        const runtime::AttemptId& attempt_id,
+        ExecutionOutcome outcome,
+        std::shared_ptr<const ExecutionEvidence> evidence = {},
+        ExecutionEffectDisposition effect_disposition = ExecutionEffectDisposition::EFFECT_UNKNOWN)
+        : operation_id_(operation_id),
+          attempt_id_(attempt_id),
+          outcome_(outcome),
+          evidence_(std::move(evidence)),
+          effect_disposition_(effect_disposition)
     {
     }
 
@@ -49,11 +59,18 @@ public:
         return evidence_;
     }
 
+    [[nodiscard]]
+    ExecutionEffectDisposition effectDisposition() const noexcept
+    {
+        return effect_disposition_;
+    }
+
 private:
     const runtime::OperationId operation_id_;
     const runtime::AttemptId attempt_id_;
     const ExecutionOutcome outcome_;
     const std::shared_ptr<const ExecutionEvidence> evidence_;
+    const ExecutionEffectDisposition effect_disposition_;
 };
 
 } // namespace runtime::execution

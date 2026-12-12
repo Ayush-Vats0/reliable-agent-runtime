@@ -295,12 +295,23 @@ getAttemptCount()   |	std::size_t	     |     Matches the container's size() retu
              return AttemptCreationResult::STALE_AUTHORIZATION;
           }
 
-          // Step 4: Verify lifecycle eligibility.
-          // The attempt must be associated while the Operation
-          // is still in VALIDATING, before it transitions to READY.
-          if (lifecycle_state != LifecycleState::VALIDATING)
+          // Step 4: Verify lifecycle eligibility and Attempt-history consistency.
+          //
+          // Initial Attempt:
+          //   VALIDATING with no existing Attempts.
+          //
+          // Retry Attempt:
+          //   RECOVERING with at least one existing Attempt.
+          //
+          // Runtime-issued authorization must identify the exact state.
+
+          const bool initial_attempt_eligible = lifecycle_state == LifecycleState::VALIDATING && attempts.empty();
+
+          const bool retry_attempt_eligible = lifecycle_state == LifecycleState::RECOVERING && !attempts.empty();
+
+          if (!initial_attempt_eligible && !retry_attempt_eligible)
           {
-             return AttemptCreationResult::OPERATION_NOT_VALIDATING;
+              return AttemptCreationResult::OPERATION_STATE_NOT_ELIGIBLE;
           }
 
           // Step 5: Verify expected attempt count.

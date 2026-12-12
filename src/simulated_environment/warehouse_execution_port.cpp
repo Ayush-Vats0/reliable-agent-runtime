@@ -1,5 +1,6 @@
 #include "runtime/simulated_environment/warehouse_execution_port.hpp"
 #include "runtime/environment/environment_integration_configuration_error.hpp"
+
 #include <algorithm>
 #include <exception>
 #include <memory>
@@ -36,15 +37,18 @@ runtime::execution::ExecutionOutcome WarehouseExecutionPort::mapSimulationStatus
     return ExecutionOutcome::UNKNOWN;
 }
 
-
 runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtime::execution::ExecutionRequest& request)
 {
     using runtime::execution::ExecutionOutcome;
     using runtime::execution::ExecutionResult;
+    using runtime::execution::ExecutionEffectDisposition;
     using runtime::environment::EnvironmentIntegrationConfigurationError;
 
     // First preserve AttemptId deduplication.
-    const auto existing_receipt = std::find_if(receipts_.begin(), receipts_.end(), [&request](const Receipt& receipt)
+    const auto existing_receipt = std::find_if(
+        receipts_.begin(),
+        receipts_.end(),
+        [&request](const Receipt& receipt)
         {
             return receipt.attempt_id == request.attemptId();
         });
@@ -53,11 +57,22 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
     {
         if (!(existing_receipt->operation_id == request.operationId()))
         {
-            return ExecutionResult(request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN);
+            return ExecutionResult(
+                request.operationId(),
+                request.attemptId(),
+                ExecutionOutcome::UNKNOWN,
+                {},
+                ExecutionEffectDisposition::EFFECT_UNKNOWN
+            );
         }
 
-        return ExecutionResult(existing_receipt->operation_id, existing_receipt->attempt_id, existing_receipt->completed
-                ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN, existing_receipt->evidence);
+        return ExecutionResult(
+            existing_receipt->operation_id,
+            existing_receipt->attempt_id,
+            existing_receipt->completed ? existing_receipt->outcome : ExecutionOutcome::UNKNOWN,
+            existing_receipt->evidence,
+            existing_receipt->completed ? existing_receipt->effect_disposition : ExecutionEffectDisposition::EFFECT_UNKNOWN
+        );
     }
 
     // Validate environment-specific representation before
@@ -66,7 +81,7 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
 
     if (!warehouse_action)
     {
-        throw EnvironmentIntegrationConfigurationError("WarehouseExecutionPort received an incompatible ""ValidatedAction implementation.");
+        throw EnvironmentIntegrationConfigurationError("WarehouseExecutionPort received an incompatible ValidatedAction implementation.");
     }
 
     const auto& payload = warehouse_action->warehousePayload();
@@ -78,7 +93,16 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
 
     // Reserve the AttemptId before invoking the simulator.
     // A repeated request must not execute this attempt again.
-    receipts_.push_back(Receipt{request.operationId(), request.attemptId(), ExecutionOutcome::UNKNOWN, false});
+    receipts_.push_back(
+        Receipt{
+            request.operationId(),
+            request.attemptId(),
+            ExecutionOutcome::UNKNOWN,
+            false,
+            {},
+            ExecutionEffectDisposition::EFFECT_UNKNOWN
+        }
+    );
 
     Receipt& receipt = receipts_.back();
 
@@ -87,6 +111,8 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
         const WarehouseSimulationResult simulation_result = simulator_.executeAction(*payload);
 
         receipt.outcome = mapSimulationStatus(simulation_result.status());
+
+        receipt.effect_disposition = simulation_result.effectDisposition();
 
         if (receipt.outcome == ExecutionOutcome::CONFIRMED_SUCCESS)
         {
@@ -100,18 +126,30 @@ runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtim
         // The simulator may have changed state before an exception.
         // Preserve uncertainty and prohibit re-execution of this attempt.
         receipt.outcome = ExecutionOutcome::UNKNOWN;
+        receipt.effect_disposition = ExecutionEffectDisposition::EFFECT_UNKNOWN;
         receipt.completed = true;
     }
 
-    return ExecutionResult(receipt.operation_id, receipt.attempt_id, receipt.outcome, receipt.evidence);
+    return ExecutionResult(
+        receipt.operation_id,
+        receipt.attempt_id,
+        receipt.outcome,
+        receipt.evidence,
+        receipt.effect_disposition
+    );
 }
 
-std::optional<runtime::execution::ExecutionResult> WarehouseExecutionPort::queryResult(const runtime::OperationId& operation_id,
-    const runtime::AttemptId& attempt_id) const
+std::optional<runtime::execution::ExecutionResult> WarehouseExecutionPort::queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id
+) const
 {
     using runtime::execution::ExecutionResult;
+    using runtime::execution::ExecutionOutcome;
+    using runtime::execution::ExecutionEffectDisposition;
 
-    const auto receipt = std::find_if(receipts_.begin(), receipts_.end(), [&operation_id, &attempt_id](const Receipt& candidate)
+    const auto receipt = std::find_if(
+        receipts_.begin(),
+        receipts_.end(),
+        [&operation_id, &attempt_id](const Receipt& candidate)
         {
             return candidate.attempt_id == attempt_id && candidate.operation_id == operation_id;
         });
@@ -121,8 +159,13 @@ std::optional<runtime::execution::ExecutionResult> WarehouseExecutionPort::query
         return std::nullopt;
     }
 
-    return ExecutionResult(receipt->operation_id, receipt->attempt_id, receipt->completed ? receipt->outcome : runtime::execution::ExecutionOutcome::UNKNOWN,
-           receipt->evidence);
+    return ExecutionResult(
+        receipt->operation_id,
+        receipt->attempt_id,
+        receipt->completed ? receipt->outcome : ExecutionOutcome::UNKNOWN,
+        receipt->evidence,
+        receipt->completed ? receipt->effect_disposition : ExecutionEffectDisposition::EFFECT_UNKNOWN
+    );
 }
 
 } // namespace runtime::warehouse

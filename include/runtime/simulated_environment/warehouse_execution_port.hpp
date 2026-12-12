@@ -8,6 +8,7 @@
 #include "runtime/execution/environment_execution_port.hpp"
 #include "runtime/execution/execution_evidence.hpp"
 #include "runtime/simulated_environment/warehouse_simulator.hpp"
+#include "runtime/execution/execution_effect_disposition.hpp"
 
 namespace runtime::warehouse
 {
@@ -38,6 +39,7 @@ private:
         runtime::execution::ExecutionOutcome outcome;
         bool completed;
         std::shared_ptr<const runtime::execution::ExecutionEvidence> evidence;
+        runtime::execution::ExecutionEffectDisposition effect_disposition;
     };
 
     [[nodiscard]]

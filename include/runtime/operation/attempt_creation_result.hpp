@@ -10,7 +10,7 @@ enum class AttemptCreationResult
     AUTHORIZATION_ALREADY_USED,
     OPERATION_MISMATCH,
     STALE_AUTHORIZATION,
-    OPERATION_NOT_VALIDATING,
+    OPERATION_STATE_NOT_ELIGIBLE,
     DUPLICATE_ATTEMPT_ID,
     ATTEMPT_NUMBER_EXHAUSTED
 };
@@ -22,13 +22,14 @@ enum class AttemptCreationResult
 /*
 Operation performs the following checks, in this exact order:
 
-Step	Validation	                                                 Failure result
-1	Consume authorization	                                        AUTHORIZATION_ALREADY_USED
-2	Verify Operation ID	                                        OPERATION_MISMATCH
-3	Compare expected lifecycle state with current lifecycle state	STALE_AUTHORIZATION
-4	Verify current lifecycle state is VALIDATING	                OPERATION_NOT_VALIDATING
-5	Compare expected attempt count with actual attempt count	STALE_AUTHORIZATION
-6	Check whether Attempt ID already exists	                        DUPLICATE_ATTEMPT_ID
-7	Check attempt-number capacity	                                ATTEMPT_NUMBER_EXHAUSTED
-8	Construct and store the new attempt	                        CREATED
+Step	Validation	                                Failure result
+1	Consume authorization	                        AUTHORIZATION_ALREADY_USED
+2	Verify Operation ID	                        OPERATION_MISMATCH
+3	Compare expected lifecycle state	        STALE_AUTHORIZATION
+4	Validate lifecycle and Attempt-history pairing	OPERATION_STATE_NOT_ELIGIBLE
+5	Compare expected Attempt count	                STALE_AUTHORIZATION
+6	Reject duplicate Attempt ID	                DUPLICATE_ATTEMPT_ID
+7	Check Attempt-number capacity	                ATTEMPT_NUMBER_EXHAUSTED
+8	Construct and store Attempt	                CREATED
+
 */

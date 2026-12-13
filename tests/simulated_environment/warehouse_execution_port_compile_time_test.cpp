@@ -1,11 +1,16 @@
 #include <type_traits>
-
 #include "runtime/execution/environment_execution_port.hpp"
 #include "runtime/simulated_environment/warehouse_execution_port.hpp"
-
 #include <memory>
 #include <utility>
 #include "runtime/simulated_environment/warehouse_simulation_result.hpp"
+#include "runtime/execution/executor_health_status.hpp"
+
+static_assert(std::is_same_v<decltype(std::declval<const runtime::warehouse::WarehouseExecutionPort&>()
+		.queryExecutorHealthStatus()), runtime::execution::ExecutorHealthStatus>);
+
+static_assert(std::is_same_v<decltype(std::declval<const runtime::warehouse::WarehouseSimulator&>().executorHealthStatus()), runtime::execution::ExecutorHealthStatus>
+);
 
 using runtime::execution::ExecutionEffectDisposition;
 using runtime::warehouse::WarehouseSimulationResult;

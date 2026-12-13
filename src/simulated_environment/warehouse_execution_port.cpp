@@ -37,6 +37,11 @@ runtime::execution::ExecutionOutcome WarehouseExecutionPort::mapSimulationStatus
     return ExecutionOutcome::UNKNOWN;
 }
 
+runtime::execution::ExecutorHealthStatus WarehouseExecutionPort::queryExecutorHealthStatus() const noexcept
+{
+    return simulator_.executorHealthStatus();
+}
+
 runtime::execution::ExecutionResult WarehouseExecutionPort::execute(const runtime::execution::ExecutionRequest& request)
 {
     using runtime::execution::ExecutionOutcome;

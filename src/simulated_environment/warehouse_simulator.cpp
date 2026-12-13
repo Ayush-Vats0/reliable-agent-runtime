@@ -169,6 +169,15 @@ std::optional<WarehouseSimulator::Quantity> WarehouseSimulator::locationCapacity
     return iterator->second;
 }
 
+runtime::execution::ExecutorHealthStatus WarehouseSimulator::executorHealthStatus() const noexcept
+{
+    return executor_health_status_;
+}
+
+void WarehouseSimulator::setExecutorHealthStatus(runtime::execution::ExecutorHealthStatus status) noexcept
+{
+    executor_health_status_ = status;
+}
 
 WarehouseSimulationResult WarehouseSimulator::executeAction(const WarehouseActionPayload& action)
 {

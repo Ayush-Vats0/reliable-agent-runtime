@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 #include "runtime/simulated_environment/warehouse_simulation_result.hpp"
+#include "runtime/execution/executor_health_status.hpp"
 
 namespace runtime::warehouse
 {
@@ -52,6 +53,11 @@ public:
     [[nodiscard]]
     WarehouseSimulationResult executeAction(const WarehouseActionPayload& action);
 
+    [[nodiscard]]
+    runtime::execution::ExecutorHealthStatus executorHealthStatus() const noexcept;
+
+    void setExecutorHealthStatus(runtime::execution::ExecutorHealthStatus status) noexcept;
+
 private:
     std::unordered_set<std::string> registered_sku_ids_;
 
@@ -60,6 +66,8 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, Quantity>> inventory_by_sku_;
 
     std::unordered_map<std::string, Quantity> location_occupancy_;
+
+    runtime::execution::ExecutorHealthStatus executor_health_status_{runtime::execution::ExecutorHealthStatus::HEALTHY};
 };
 
 } // namespace runtime::warehouse

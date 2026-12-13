@@ -45,7 +45,8 @@ public:
         IClock& clock,
         IdentifierProvider& identifier_provider,
         const recovery::RecoveryPolicyConfiguration& recovery_configuration,
-        const recovery::ReconciliationConfiguration& reconciliation_configuration
+        const recovery::ReconciliationConfiguration& reconciliation_configuration,
+        std::uint32_t executor_health_unhealthy_observation_threshold = 3U
     );
 
     [[nodiscard]]
@@ -131,6 +132,17 @@ private:
          RELEASE_PENDING
     };
 
+    enum class ExecutorHealthRestrictionState
+    {
+         INACTIVE,
+         REGISTRATION_REQUIRED,
+         REGISTRATION_PENDING,
+         ACTIVE,
+         RELEASE_PENDING,
+         REGISTRATION_FAILED,
+         RELEASE_FAILED
+    };
+
     enum class RegisteredOperationScanResult
     {
          CLEAR,
@@ -185,8 +197,30 @@ private:
     // The local deadline independently enforces the cooldown while
     // Registry registration is pending.
     std::map<std::string, LateResolutionCooldownRecord> late_resolution_cooldowns_;
-
     std::optional<TimePoint> late_resolution_cooldown_until_{};
+    // Consecutive explicit UNHEALTHY observations.
+    // Reset only by an explicit HEALTHY observation.
+    std::uint32_t consecutive_unhealthy_executor_observations_{0};
+
+    // Local fail-closed dispatch block. This can become active
+    // before the Registry restriction reaches its threshold.
+    bool executor_health_dispatch_blocked_{false};
+
+    ExecutorHealthRestrictionState executor_health_restriction_state_{ExecutorHealthRestrictionState::INACTIVE};
+
+    // One stable ID per executor-health restriction lifecycle.
+    std::optional<RestrictionId> executor_health_restriction_id_{};
+
+    // Runtime-owned 60-second reassessment deadline.
+    std::optional<TimePoint> executor_health_cooldown_until_{};
+
+    // Version captured before beginning a Registry release.
+    // The release authorization must be bound to this version.
+    std::optional<std::uint64_t> executor_health_release_expected_version_{};
+
+    // Configurable number of consecutive explicit UNHEALTHY
+    // observations required to register the health restriction.
+    const std::uint32_t executor_health_unhealthy_observation_threshold_;
 
     [[nodiscard]]
     RestrictionRegistrationResult activateRuntimeCoordinationHold(const std::string& reason);
@@ -194,6 +228,8 @@ private:
     void activateUnresolvedOperationHold(const OperationId& operation_id, const AttemptId& attempt_id) noexcept;
 
     void advanceUnresolvedOperationHoldRelease(const RestrictionEventTransactionResolutionResult& resolution) noexcept;
+
+    void advanceExecutorHealthRestriction(const RestrictionEventTransactionResolutionResult& resolution) noexcept;
 };
 
 } // namespace runtime

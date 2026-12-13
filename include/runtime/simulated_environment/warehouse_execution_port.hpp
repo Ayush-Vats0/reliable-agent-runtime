@@ -31,6 +31,9 @@ public:
     [[nodiscard]]
     std::optional<runtime::execution::ExecutionResult> queryResult(const runtime::OperationId& operation_id, const runtime::AttemptId& attempt_id) const override;
 
+    [[nodiscard]]
+    runtime::execution::ExecutorHealthStatus queryExecutorHealthStatus() const noexcept override;
+
 private:
     struct Receipt final
     {

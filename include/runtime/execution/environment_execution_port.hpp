@@ -6,6 +6,7 @@
 #include "runtime/execution/execution_request.hpp"
 #include "runtime/execution/execution_result.hpp"
 #include "runtime/execution/authoritative_execution_update.hpp"
+#include "runtime/execution/executor_health_status.hpp"
 
 namespace runtime::execution
 {
@@ -26,6 +27,11 @@ public:
     virtual std::optional<ExecutionResult> queryResult(
         const runtime::OperationId& operation_id,
         const runtime::AttemptId& attempt_id) const = 0;
+
+   // Read the current executor-health status.
+   // This operation must never execute or re-execute an action.
+   [[nodiscard]]
+   virtual ExecutorHealthStatus queryExecutorHealthStatus() const noexcept = 0;
 
 protected:
     // Trusted adapter boundary.

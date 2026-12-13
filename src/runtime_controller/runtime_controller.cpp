@@ -113,7 +113,8 @@ RuntimeController::RuntimeController(
     IClock& clock,
     IdentifierProvider& identifier_provider,
     const recovery::RecoveryPolicyConfiguration& recovery_configuration,
-    const recovery::ReconciliationConfiguration& reconciliation_configuration
+    const recovery::ReconciliationConfiguration& reconciliation_configuration,
+    std::uint32_t executor_health_unhealthy_observation_threshold
     )
     : environment_integration_(std::move(environment_integration)),
       event_logger_service_(event_logger_service),
@@ -124,7 +125,8 @@ RuntimeController::RuntimeController(
       clock_(clock),
       identifier_provider_(identifier_provider),
       recovery_policy_(recovery_configuration),
-      reconciliation_coordinator_(reconciliation_configuration, action_executor_, clock_)
+      reconciliation_coordinator_(reconciliation_configuration, action_executor_, clock_),
+      executor_health_unhealthy_observation_threshold_(executor_health_unhealthy_observation_threshold)
 {
     if (!environment_integration_)
     {
@@ -134,6 +136,11 @@ RuntimeController::RuntimeController(
     if (!action_executor_.isBoundTo(environment_integration_->executionPort()))
     {
         throw environment::EnvironmentIntegrationConfigurationError("ActionExecutor is not bound to the EnvironmentIntegration execution port.");
+    }
+
+    if (executor_health_unhealthy_observation_threshold_ == 0U)
+    {
+        throw std::invalid_argument("Executor-health unhealthy observation threshold must be greater than zero.");
     }
 }
 
@@ -631,7 +638,14 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
     try
     {
-        attempt = operation->findAttempt(attempt_id);
+        attempt.reset();
+
+        const auto found_attempt = operation->findAttempt(attempt_id);
+
+        if (found_attempt.has_value())
+        {
+           attempt.emplace(std::move(found_attempt.value()));
+        }
     }
     catch (...)
     {
@@ -737,7 +751,14 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
         try
         {
-            failed_attempt = operation->findAttempt(attempt_id);
+            failed_attempt.reset();
+
+            const auto found_failed_attempt = operation->findAttempt(attempt_id);
+
+            if (found_failed_attempt.has_value())
+            {
+                failed_attempt.emplace(std::move(found_failed_attempt.value()));
+            }
         }
         catch (...)
         {
@@ -871,8 +892,16 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
         try
         {
-            terminal_snapshot = operation->createSnapshot();
-            final_attempt = operation->findAttempt(attempt_id);
+            terminal_snapshot.emplace(operation->createSnapshot());
+
+            final_attempt.reset();
+
+            const auto found_final_attempt = operation->findAttempt(attempt_id);
+
+            if (found_final_attempt.has_value())
+            {
+                final_attempt.emplace(std::move(found_final_attempt.value()));
+            }
         }
         catch (...)
         {
@@ -980,7 +1009,15 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
     try
     {
-        succeeded_attempt = operation->findAttempt(attempt_id);
+
+         succeeded_attempt.reset();
+
+         const auto found_succeeded_attempt = operation->findAttempt(attempt_id);
+
+         if (found_succeeded_attempt.has_value())
+         {
+            succeeded_attempt.emplace(std::move(found_succeeded_attempt.value()));
+         }
     }
     catch (...)
     {
@@ -1078,7 +1115,14 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
     try
     {
-        verified_attempt = operation->findAttempt(attempt_id);
+      verified_attempt.reset();
+
+      const auto found_verified_attempt = operation->findAttempt(attempt_id);
+
+      if (found_verified_attempt.has_value())
+      {
+         verified_attempt.emplace(std::move(found_verified_attempt.value()));
+      }
     }
     catch (...)
     {
@@ -1177,7 +1221,14 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
         try
         {
-            final_attempt = operation->findAttempt(attempt_id);
+            final_attempt.reset();
+
+            const auto found_final_attempt = operation->findAttempt(attempt_id);
+
+            if (found_final_attempt.has_value())
+            {
+              final_attempt.emplace(std::move(found_final_attempt.value()));
+            }
 
             if (operation->getLifecycleState() != LifecycleState::COMPLETED)
             {
@@ -1330,7 +1381,14 @@ LateResolutionResult RuntimeController::resolveUnresolvedOperation(const executi
 
     try
     {
-        final_attempt = operation->findAttempt(attempt_id);
+        final_attempt.reset();
+
+        const auto found_final_attempt = operation->findAttempt(attempt_id);
+
+        if (found_final_attempt.has_value())
+        {
+           final_attempt.emplace(std::move(found_final_attempt.value()));
+        }
 
         if (operation->getLifecycleState() != LifecycleState::FAILED)
         {
@@ -2104,7 +2162,7 @@ bool RuntimeController::ensureLateResolutionCooldown(const OperationId& operatio
         }
 
         // First check for an already committed Registry record.
-        std::optional<RestrictionSnapshot> existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+       std::optional<RestrictionSnapshot> existing = restriction_registry_.getRestriction(cooldown.restriction_id);
 
         if (existing.has_value())
         {
@@ -2165,7 +2223,14 @@ bool RuntimeController::ensureLateResolutionCooldown(const OperationId& operatio
         }
 
         // Resolution may have committed the record.
-        existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+         existing.reset();
+
+         const auto refreshed_restriction = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+         if (refreshed_restriction.has_value())
+         {
+             existing.emplace(std::move(refreshed_restriction.value()));
+         }
 
         if (existing.has_value())
         {
@@ -2215,7 +2280,14 @@ bool RuntimeController::ensureLateResolutionCooldown(const OperationId& operatio
         {
             case RestrictionRegistrationResult::REGISTERED:
             {
-                existing = restriction_registry_.getRestriction(cooldown.restriction_id);
+                existing.reset();
+
+                const auto refreshed_restriction = restriction_registry_.getRestriction(cooldown.restriction_id);
+
+                if (refreshed_restriction.has_value())
+                {
+                   existing.emplace(std::move(refreshed_restriction.value()));
+                }
 
                 if (!existing.has_value() ||
                     existing->restriction_type != RestrictionType::COOLDOWN ||
@@ -2398,7 +2470,43 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
         return result;
     }
 
-        if (late_resolution_cooldown_until_.has_value() && clock_.now() < late_resolution_cooldown_until_.value())
+    // Executor health is a Runtime-owned admission condition.
+    // The local block applies before Registry restriction activation
+    // and remains active while registration or release is unresolved.
+
+    if (executor_health_dispatch_blocked_ || executor_health_restriction_state_ != ExecutorHealthRestrictionState::INACTIVE)
+    {
+        result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+        result.reason_codes.push_back("EXECUTOR_HEALTH_DISPATCH_BLOCKED");
+
+        if (executor_health_cooldown_until_.has_value())
+        {
+            const TimePoint current_time = clock_.now();
+
+            const TimePoint& deadline = executor_health_cooldown_until_.value();
+
+            if (current_time >= deadline)
+            {
+                // Reassessment is due. This does not authorize admission.
+                result.cooldown_remaining_seconds = 0U;
+            }
+            else
+            {
+              // Round upward so the Agent is never told to retry
+              // earlier than the actual reassessment deadline.
+              const auto remaining_seconds = std::chrono::ceil<std::chrono::seconds>(deadline - current_time).count();
+
+              const std::uint64_t bounded_seconds = std::min<std::uint64_t>(static_cast<std::uint64_t>(remaining_seconds), std::numeric_limits<std::uint32_t>::max());
+
+              result.cooldown_remaining_seconds =  static_cast<std::uint32_t>(bounded_seconds);
+            }
+        }
+
+        return result;
+    }
+
+    if (late_resolution_cooldown_until_.has_value() && clock_.now() < late_resolution_cooldown_until_.value())
     {
         result.status = ActionProcessingStatus::ADMISSION_HOLD;
 
@@ -5452,6 +5560,239 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 };
 
 
+
+auto retainApprovedRetryBarrier = [&](
+    Operation* operation,
+    const OperationId& operation_id,
+    const AttemptId& attempt_id) -> bool
+{
+    // A barrier-creation failure must never leave a retry
+    // Operation READY without a corresponding authorization event.
+   const std::string operation_key = operation_id.getValue();
+
+    const auto fail = [&](const std::string& detail) -> bool
+    {
+      bool failure_disposition_confirmed = false;
+
+      try
+      {
+        if (operation != nullptr)
+        {
+            const OperationSnapshot snapshot = operation->createSnapshot();
+
+            const std::size_t attempt_count = snapshot.attempts.size();
+
+            const bool attempt_count_valid = attempt_count > 1U &&
+                attempt_count <= static_cast<std::size_t>(
+                    std::numeric_limits<std::uint32_t>::max());
+
+            const bool map_entry_exists = pending_pre_execution_barriers_.find(operation_key) != pending_pre_execution_barriers_.end();
+
+            const bool order_entry_exists =
+                std::find(
+                    pending_barrier_order_.begin(),
+                    pending_barrier_order_.end(),
+                    operation_key
+                ) != pending_barrier_order_.end();
+
+            if (snapshot.operation_id == operation_id &&
+                snapshot.lifecycle_state == LifecycleState::READY &&
+                attempt_count_valid &&
+                !map_entry_exists &&
+                !order_entry_exists)
+            {
+                const ExecutionAttemptSnapshot& attempt = snapshot.attempts.back();
+
+                if (attempt.operation_id == operation_id &&
+                    attempt.attempt_id == attempt_id &&
+                    attempt.attempt_number == static_cast<std::uint32_t>(attempt_count) &&
+                    attempt.status == ExecutionStatus::NOT_STARTED &&
+                    !attempt.verification_outcome.has_value())
+                {
+                    LifecycleAuthorization authorization{
+                        operation_id,
+                        LifecycleState::READY,
+                        LifecycleState::FAILED,
+                        OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE,
+                        detail
+                    };
+
+                    const auto transition = operation->tryTransitionLifecycleState(authorization);
+
+                    if (transition == LifecycleTransitionResult::TRANSITIONED)
+                    {
+                        const OperationSnapshot final_snapshot = operation->createSnapshot();
+
+                        const std::size_t final_attempt_count = final_snapshot.attempts.size();
+
+                        const bool final_attempt_count_valid = final_attempt_count > 1U &&
+                            final_attempt_count <= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+
+                        if (final_snapshot.operation_id == operation_id &&
+                            final_snapshot.lifecycle_state == LifecycleState::FAILED &&
+                            final_snapshot.failure_kind.has_value() &&
+                            *final_snapshot.failure_kind == OperationFailureKind::PRE_EXECUTION_COORDINATION_FAILURE &&
+                            final_snapshot.failure_detail.has_value() &&
+                            *final_snapshot.failure_detail == detail &&
+                            final_attempt_count_valid)
+                        {
+                            const ExecutionAttemptSnapshot& final_attempt = final_snapshot.attempts.back();
+
+                            failure_disposition_confirmed = final_attempt.operation_id == operation_id &&
+                                final_attempt.attempt_id == attempt_id &&
+                                final_attempt.attempt_number == static_cast<std::uint32_t>(final_attempt_count) &&
+                                final_attempt.status == ExecutionStatus::NOT_STARTED &&
+                                !final_attempt.verification_outcome.has_value();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        failure_disposition_confirmed = false;
+    }
+
+    if (!failure_disposition_confirmed)
+    {
+        recordCoordinationFailure(
+            operation_id,
+            attempt_id,
+            CoordinationFailureStage::BARRIER_INVARIANT_VALIDATION,
+            LifecycleState::READY,
+            ExecutionStatus::NOT_STARTED,
+            "Retry pre-execution barrier creation failed, and Runtime "
+            "could not confirm a terminal Operation failure disposition. " +
+                detail
+        );
+    }
+
+    return false;
+};
+
+    // Step 1: Validate the newly prepared retry Attempt.
+    if (operation == nullptr)
+    {
+        recordCoordinationFailure(
+            operation_id,
+            attempt_id,
+            CoordinationFailureStage::BARRIER_INVARIANT_VALIDATION,
+            LifecycleState::READY,
+            ExecutionStatus::NOT_STARTED,
+            "Retry barrier creation received a null Operation."
+        );
+
+        return false;
+    }
+
+    std::optional<OperationSnapshot> snapshot;
+
+    try
+    {
+        snapshot.emplace(operation->createSnapshot());
+    }
+    catch (...)
+    {
+        return fail("Operation snapshot failed during retry barrier creation.");
+    }
+
+    if (snapshot->operation_id != operation_id ||
+        snapshot->lifecycle_state != LifecycleState::READY ||
+        snapshot->attempts.size() < 2U ||
+        snapshot->attempts.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
+    {
+        return fail("Operation identity, lifecycle, or retry Attempt count is invalid.");
+    }
+
+    const ExecutionAttemptSnapshot& attempt = snapshot->attempts.back();
+
+    if (attempt.operation_id != operation_id ||
+        attempt.attempt_id != attempt_id ||
+        attempt.attempt_number != static_cast<std::uint32_t>(snapshot->attempts.size()) ||
+        attempt.status != ExecutionStatus::NOT_STARTED ||
+        attempt.verification_outcome.has_value())
+    {
+        return fail("The latest retry Attempt does not match its expected initial state.");
+    }
+
+    const std::uint32_t attempt_number = attempt.attempt_number;
+
+    // Step 2: Confirm that neither barrier container already
+    // contains an entry for this Operation.
+
+    const bool map_entry_exists = pending_pre_execution_barriers_.find(operation_key) != pending_pre_execution_barriers_.end();
+
+    const bool order_entry_exists =
+          std::find(
+              pending_barrier_order_.begin(),
+              pending_barrier_order_.end(),
+              operation_key) != pending_barrier_order_.end();
+
+     if (map_entry_exists || order_entry_exists)
+     {
+         return fail("A pre-execution barrier already exists for the retry Operation.");
+     }
+
+    // Step 3: Create a fresh authorization-intent event.
+    std::optional<PendingEvent> pending_event;
+
+    try
+    {
+        EventData event_data{
+            EventDomain::RUNTIME,
+            EventSource::RUNTIME_CONTROLLER,
+            ExecutionAuthorizationIntentEvent{
+                operation_id,
+                attempt_id,
+                attempt_number
+            }
+        };
+
+        pending_event.emplace(event_logger_service_.createEvent(std::move(event_data)));
+    }
+    catch (...)
+    {
+        return fail("Event Logger failed to create the retry authorization-intent event.");
+    }
+
+    // Step 4: Retain the exact PendingEvent.
+    decltype(pending_pre_execution_barriers_)::iterator barrier_iterator;
+
+    try
+    {
+        const auto insertion = pending_pre_execution_barriers_.try_emplace(operation_key, PendingPreExecutionBarrier{std::move(*pending_event)});
+
+        if (!insertion.second)
+        {
+            return fail("Retry barrier map insertion unexpectedly found an existing entry.");
+        }
+
+        barrier_iterator = insertion.first;
+    }
+    catch (...)
+    {
+        return fail("Retry barrier map insertion failed.");
+    }
+
+    // Step 5: Establish deterministic traversal order.
+    try
+    {
+        pending_barrier_order_.push_back(operation_key);
+    }
+    catch (...)
+    {
+        // Roll back the map insertion to preserve the one-to-one invariant.
+        pending_pre_execution_barriers_.erase(barrier_iterator);
+
+        return fail("Retry barrier ordered-index insertion failed.");
+    }
+
+    // Step 6: Retain the event without submitting it here.
+    // The normal advancement pipeline submits this exact PendingEvent.
+    return true;
+};
+
     enum class MismatchRecoveryProcessingResult
     {
         FAILED_FINALIZED,
@@ -5798,6 +6139,14 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
             record_iterator->second.reconciliation_attempt_id.reset();
         }
 
+        if (!retainApprovedRetryBarrier(
+                   operation,
+                   operation_id,
+                   *new_attempt_id))
+       {
+           return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+       }
+
         return MismatchRecoveryProcessingResult::RETRY_PREPARED;
       }
 
@@ -6048,53 +6397,38 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
     std::unordered_set<std::string> ordered_warning_keys{};
 
-    ordered_warning_keys.reserve(
-        pending_late_resolution_warning_order_.size()
-    );
+    ordered_warning_keys.reserve(pending_late_resolution_warning_order_.size());
 
-    for (const std::string& warning_key :
-         pending_late_resolution_warning_order_)
+    for (const std::string& warning_key : pending_late_resolution_warning_order_)
     {
         if (!ordered_warning_keys.insert(warning_key).second)
         {
-            activateLoggerStateHold(
-                "Duplicate OperationId exists in the late-resolution warning order."
-            );
+            activateLoggerStateHold("Duplicate OperationId exists in the late-resolution warning order.");
 
             return result;
         }
 
-        const auto warning_iterator =
-            pending_late_resolution_warnings_.find(warning_key);
+        const auto warning_iterator = pending_late_resolution_warnings_.find(warning_key);
 
         if (warning_iterator == pending_late_resolution_warnings_.end())
         {
-            activateLoggerStateHold(
-                "Late-resolution warning order references a missing warning."
-            );
+            activateLoggerStateHold("Late-resolution warning order references a missing warning.");
 
             return result;
         }
 
-        const auto* warning_payload =
-            std::get_if<LateResolutionWarningEvent>(
-                &warning_iterator->second.event.getData().payload
-            );
+        const auto* warning_payload = std::get_if<LateResolutionWarningEvent>(&warning_iterator->second.event.getData().payload);
 
         if (warning_payload == nullptr)
         {
-            activateLoggerStateHold(
-                "Retained late-resolution warning has an invalid event payload."
-            );
+            activateLoggerStateHold("Retained late-resolution warning has an invalid event payload.");
 
             return result;
         }
 
         if (warning_payload->operation_id.getValue() != warning_key)
         {
-            activateLoggerStateHold(
-                "Late-resolution warning map key does not match its event OperationId."
-            );
+            activateLoggerStateHold("Late-resolution warning map key does not match its event OperationId.");
 
             return result;
         }
@@ -6791,17 +7125,23 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
             return result;
         }
 
-        if (*attempt_count_result != 1)
-        {
-            recordBarrierInvariantFailure(
-                operation_id,
-                attempt_id,
-                observed_lifecycle_state,
-                std::nullopt,
-                "Terminal pre-execution barrier does not reference an Operation with exactly one attempt.");
+        const std::size_t attempt_count = static_cast<std::size_t>(*attempt_count_result);
 
-            return result;
-        }
+        const bool attempt_count_valid = attempt_count > 0U && attempt_count <= static_cast<std::size_t>(
+        std::numeric_limits<std::uint32_t>::max()) && attempt_count == static_cast<std::size_t>(attempt_number);
+
+        if (!attempt_count_valid)
+        {
+           recordBarrierInvariantFailure(
+                   operation_id,
+                   attempt_id,
+                   observed_lifecycle_state,
+                   std::nullopt,
+                  "Terminal pre-execution barrier does not match the "
+                  "Operation's registered Attempt count.");
+
+           return result;
+       }
 
         // Independently retrieve and validate the initial attempt.
 
@@ -6840,7 +7180,6 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         if (attempt_snapshot.operation_id != operation_id ||
             attempt_snapshot.attempt_id != attempt_id ||
             attempt_snapshot.attempt_number != attempt_number ||
-            attempt_snapshot.attempt_number != 1 ||
             attempt_snapshot.status != ExecutionStatus::NOT_STARTED)
         {
             recordBarrierInvariantFailure(
@@ -6848,7 +7187,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 attempt_id,
                 observed_lifecycle_state,
                 attempt_snapshot.status,
-                "Initial attempt does not match its terminal pre-execution barrier.");
+                "Attempt does not match its terminal pre-execution barrier.");
 
             return result;
         }
@@ -8478,19 +8817,88 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                       return result;
                }
 
-              if (!recovery_decision.has_value() || recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
-              {
-                      recordCoordinationFailure(
-                             operation_id,
-                             attempt_id,
-                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                             LifecycleState::RECOVERING,
-                             ExecutionStatus::FAILED,
-                             "The current confirmed-failure recovery path requires Recovery Policy to reject retry.",
-                             verification::VerificationOutcome::NOT_APPLICABLE);
+               if (!recovery_decision.has_value())
+               {
+                    recordCoordinationFailure(
+                              operation_id,
+                              attempt_id,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                              LifecycleState::RECOVERING,
+                              ExecutionStatus::FAILED,
+                              "Recovery Policy returned no decision during confirmed-failure recovery.",
+                              verification::VerificationOutcome::NOT_APPLICABLE);
 
-                      return result;
+                     return result;
+                }
+
+                if (recovery_decision->decisionType() == recovery::RecoveryDecisionType::RETRY_APPROVED)
+                {
+                     const auto new_attempt_id = prepareApprovedRetry(
+                                operation,
+                                operation_id,
+                                attempt_id,
+                                attempt_number,
+                                *execution_result,
+                                execution::ExecutionOutcome::CONFIRMED_FAILURE,
+                                *recovery_decision,
+                                ExecutionStatus::FAILED,
+                                verification::VerificationOutcome::NOT_APPLICABLE,
+                                CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING);
+
+                if (!new_attempt_id.has_value())
+                {
+                     return result;
+                }
+
+               // Retire the exact previous reconciliation target
+               // only after the new Attempt has been prepared.
+               const auto retry_record_iterator = operation_processing_records_.find(operation_id.getValue());
+
+               if (retry_record_iterator == operation_processing_records_.end() || !retry_record_iterator->second.reconciliation_attempt_id.has_value() ||
+                   *retry_record_iterator->second.reconciliation_attempt_id != attempt_id)
+               {
+                    recordCoordinationFailure(
+                           operation_id,
+                           attempt_id,
+                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                           LifecycleState::READY,
+                           ExecutionStatus::NOT_STARTED,
+                           "Approved retry could not retire the exact previous reconciliation target.",
+                           std::nullopt);
+
+                     return result;
                }
+
+               retry_record_iterator->second.reconciliation_attempt_id.reset();
+
+                if (!retainApprovedRetryBarrier(
+                           operation,
+                           operation_id,
+                           *new_attempt_id))
+                {
+                     return result;
+                }
+
+               // Retry is prepared. Do not execute it in this branch.
+               break;
+               }
+
+               if (recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+               {
+                   recordCoordinationFailure(
+                         operation_id,
+                         attempt_id,
+                         CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                         LifecycleState::RECOVERING,
+                         ExecutionStatus::FAILED,
+                         "Recovery Policy returned an unrecognized decision during confirmed-failure recovery.",
+                         verification::VerificationOutcome::NOT_APPLICABLE);
+
+                    return result;
+                }
+
+             // Existing RETRY_REJECTED finalization follows unchanged.
+
 
              // Retry is rejected. Finalize the Operation as FAILED.
              //
@@ -9016,6 +9424,406 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         }
     }
 
+    // Step 5.3: Observe executor health before entering execution dispatch.
+    //
+    // One health query per advancement counts as one observation.
+    // Continue observing while a provisional local health block is active,
+    // even when no confirmed barriers are currently available.
+    //
+    // Once Registry restriction processing begins, the local block remains
+    // active. Registry lifecycle handling is performed separately.
+
+    if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::INACTIVE)
+    {
+        if (!confirmed_operation_keys.empty() || executor_health_dispatch_blocked_)
+        {
+            const auto health_status = action_executor_.queryExecutorHealthStatus();
+
+            switch (health_status)
+            {
+                case execution::ExecutorHealthStatus::HEALTHY:
+                {
+                    consecutive_unhealthy_executor_observations_ = 0;
+                    executor_health_dispatch_blocked_ = false;
+                    break;
+                }
+
+                case execution::ExecutorHealthStatus::UNHEALTHY:
+                {
+                    executor_health_dispatch_blocked_ = true;
+
+                    if (consecutive_unhealthy_executor_observations_ < executor_health_unhealthy_observation_threshold_)
+                    {
+                         ++consecutive_unhealthy_executor_observations_;
+                    }
+
+                    if (consecutive_unhealthy_executor_observations_ >= executor_health_unhealthy_observation_threshold_)
+                    {
+                       executor_health_restriction_state_ = ExecutorHealthRestrictionState::REGISTRATION_REQUIRED;
+                    }
+
+                    break;
+                }
+
+                case execution::ExecutorHealthStatus::NOT_ESTABLISHED:
+                {
+                    // Block dispatch, but neither increment nor reset
+                    // the consecutive UNHEALTHY observation count.
+                    executor_health_dispatch_blocked_ = true;
+                    break;
+                }
+
+                default:
+                {
+                    // An unrecognized health status must fail closed.
+                    // Preserve the existing consecutive observation count.
+                    executor_health_dispatch_blocked_ = true;
+                    break;
+                }
+            }
+        }
+    }
+    else
+    {
+        // Registry restriction processing has started. The local
+        // dispatch block remains active until its release is confirmed.
+        executor_health_dispatch_blocked_ = true;
+    }
+
+    if (!result.restriction_resolution_result.has_value())
+    {
+        executor_health_dispatch_blocked_ = true;
+        return result;
+    }
+
+    advanceExecutorHealthRestriction(result.restriction_resolution_result.value());
+
+    // Step 5.3.1: Register the independent executor-health restriction
+    //after the configured consecutive UNHEALTHY observation threshold.
+
+    if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::REGISTRATION_REQUIRED)
+    {
+        // Keep the local dispatch block active before interacting
+        // with the Registry.
+        executor_health_dispatch_blocked_ = true;
+
+        try
+        {
+            // Generate one stable restriction ID for this lifecycle.
+            if (!executor_health_restriction_id_.has_value())
+            {
+                executor_health_restriction_id_.emplace(identifier_provider_.nextRestrictionId());
+            }
+
+            // Start the cooldown at the threshold observation,
+            // not when Registry registration eventually completes.
+            if (!executor_health_cooldown_until_.has_value())
+            {
+                executor_health_cooldown_until_.emplace(clock_.now() + std::chrono::seconds{60});
+            }
+
+            const std::string reason =
+                  "Executor health reached the configured consecutive UNHEALTHY "
+                  "observation threshold. New execution dispatch is blocked.";
+
+            RestrictionActivationAuthorization authorization(
+                executor_health_restriction_id_.value(),
+                RestrictionType::EXECUTOR_HEALTH,
+                std::nullopt,
+                reason
+            );
+
+            // Enter pending before invoking the Registry.
+            // Any exception will transition to REGISTRATION_FAILED.
+            const RestrictionRegistrationResult registration_result = restriction_registry_.registerRestriction(authorization);
+
+            switch (registration_result)
+            {
+                case RestrictionRegistrationResult::REGISTERED:
+                {
+                    const auto restriction = restriction_registry_.getRestriction(executor_health_restriction_id_.value());
+
+                    if (!restriction.has_value() || restriction->restriction_id != executor_health_restriction_id_.value() ||
+                        restriction->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                        restriction->status != RestrictionStatus::ACTIVE || restriction->expires_at.has_value() || restriction->version != 1U)
+                    {
+                        executor_health_restriction_state_ = ExecutorHealthRestrictionState::REGISTRATION_FAILED;
+
+                        try
+                        {
+                            (void)activateRuntimeCoordinationHold("Executor-health restriction registration could not be verified against the Registry.");
+                        }
+                        catch (...)
+                        {
+                            // The local executor-health block remains active.
+                        }
+
+                        return result;
+                    }
+
+                    executor_health_restriction_state_ = ExecutorHealthRestrictionState::ACTIVE;
+
+                    break;
+                }
+
+                case RestrictionRegistrationResult::PENDING:
+                {
+                    // The Registry retains the original transaction.
+                    // Do not submit another registration for this ID.
+                    executor_health_restriction_state_ = ExecutorHealthRestrictionState::REGISTRATION_PENDING;
+
+                    break;
+                }
+
+                default:
+                {
+                    executor_health_restriction_state_ = ExecutorHealthRestrictionState::REGISTRATION_FAILED;
+
+                    try
+                    {
+                        (void)activateRuntimeCoordinationHold("Executor-health restriction registration failed definitively.");
+                    }
+                    catch (...)
+                    {
+                        // The local executor-health block remains active.
+                    }
+
+                    return result;
+                }
+            }
+        }
+        catch (...)
+        {
+            executor_health_restriction_state_ = ExecutorHealthRestrictionState::REGISTRATION_FAILED;
+
+            try
+            {
+                (void)activateRuntimeCoordinationHold("An exception occurred while registering the executor-health restriction.");
+            }
+            catch (...)
+            {
+                // Preserve the local fail-closed dispatch block.
+            }
+
+            return result;
+        }
+    }
+
+    // Step 5.3.2: Reassess executor health after the
+    // Runtime-owned cooldown has expired.
+    //
+    // The Registry restriction is deliberately non-expiring.
+    // Only Runtime may initiate its release after an explicit
+    // HEALTHY observation.
+
+    if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::ACTIVE)
+    {
+        // The local dispatch block remains active throughout
+        // cooldown reassessment and Registry release.
+        executor_health_dispatch_blocked_ = true;
+
+        auto failClosed = [&](const char* reason) noexcept
+        {
+            executor_health_restriction_state_ = ExecutorHealthRestrictionState::RELEASE_FAILED;
+
+            executor_health_dispatch_blocked_ = true;
+
+            try
+            {
+                (void)activateRuntimeCoordinationHold(reason);
+            }
+            catch (...)
+            {
+                // Preserve the local coordination safety latch.
+                runtime_coordination_hold_active_ = true;
+            }
+        };
+
+        try
+        {
+            // A missing deadline while the restriction is ACTIVE
+            // represents an inconsistent Runtime state.
+            if (!executor_health_cooldown_until_.has_value())
+            {
+                failClosed("Active executor-health restriction has no retained cooldown deadline.");
+
+                return result;
+            }
+
+            const TimePoint current_time = clock_.now();
+
+            // Do not query health before the cooldown expires.
+            if (current_time < executor_health_cooldown_until_.value())
+            {
+                return result;
+            }
+
+            // Exactly one health observation at this reassessment.
+            const execution::ExecutorHealthStatus health_status = action_executor_.queryExecutorHealthStatus();
+
+            switch (health_status)
+            {
+                case execution::ExecutorHealthStatus::UNHEALTHY:
+                case execution::ExecutorHealthStatus::NOT_ESTABLISHED:
+                {
+                    // Retain the active Registry restriction.
+                    // Extend from the current time, not the old deadline.
+                    executor_health_cooldown_until_.emplace(current_time + std::chrono::seconds{60});
+
+                    return result;
+                }
+
+                case execution::ExecutorHealthStatus::HEALTHY:
+                {
+                    break;
+                }
+
+                default:
+                {
+                    failClosed("Executor-health reassessment returned an unrecognized health status.");
+
+                    return result;
+                }
+            }
+
+            // HEALTHY: validate the exact retained Registry record
+            // before initiating release.
+            if (!executor_health_restriction_id_.has_value())
+            {
+                failClosed("Executor-health release has no retained restriction ID.");
+
+                return result;
+            }
+
+            const RestrictionId& restriction_id = executor_health_restriction_id_.value();
+
+            const std::optional<RestrictionSnapshot> restriction_snapshot = restriction_registry_.getRestriction(restriction_id);
+
+            if (!restriction_snapshot.has_value() ||
+                restriction_snapshot->restriction_id != restriction_id ||
+                restriction_snapshot->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                restriction_snapshot->status != RestrictionStatus::ACTIVE ||
+                restriction_snapshot->expires_at.has_value() ||
+                restriction_snapshot->version == 0U)
+            {
+                failClosed("Executor-health Registry record failed validation before release.");
+
+                return result;
+            }
+
+            const std::uint64_t expected_version = restriction_snapshot->version;
+
+            // Registry release increments the version.
+            // Prevent unsigned integer overflow.
+            if (expected_version ==
+                std::numeric_limits<std::uint64_t>::max())
+            {
+                failClosed("Executor-health Registry version is exhausted; release cannot be authorized.");
+
+                return result;
+            }
+
+            // Retain the expected version and enter RELEASE_PENDING
+            // before invoking the Registry.
+            executor_health_release_expected_version_ = expected_version;
+
+            executor_health_restriction_state_ = ExecutorHealthRestrictionState::RELEASE_PENDING;
+
+            const std::string release_reason = "Executor health was explicitly confirmed HEALTHY after the Runtime-owned cooldown.";
+
+            RestrictionReleaseAuthorization authorization(
+                restriction_id,
+                RestrictionType::EXECUTOR_HEALTH,
+                expected_version,
+                release_reason
+            );
+
+            // Submit the release exactly once.
+            const RestrictionReleaseResult release_result = restriction_registry_.releaseRestriction(authorization);
+
+            switch (release_result)
+            {
+                case RestrictionReleaseResult::PENDING:
+                {
+                    // The Registry retains the original transaction.
+                    // Verify that the record remains ACTIVE at the
+                    // expected version. Do not submit another release.
+                    const std::optional<RestrictionSnapshot> pending_snapshot = restriction_registry_.getRestriction(restriction_id);
+
+                    if (!pending_snapshot.has_value() ||
+                        pending_snapshot->restriction_id != restriction_id ||
+                        pending_snapshot->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                        pending_snapshot->status != RestrictionStatus::ACTIVE ||
+                        pending_snapshot->expires_at.has_value() ||
+                        pending_snapshot->version != expected_version)
+                    {
+                        failClosed("Pending executor-health release did not preserve the expected Registry state.");
+                    }
+
+                    return result;
+                }
+
+                case RestrictionReleaseResult::RELEASED:
+                {
+                    // Verify the exact committed Registry transition.
+                    const std::optional<RestrictionSnapshot> released_snapshot = restriction_registry_.getRestriction(restriction_id);
+
+                    if (!released_snapshot.has_value() ||
+                        released_snapshot->restriction_id != restriction_id ||
+                        released_snapshot->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                        released_snapshot->status != RestrictionStatus::RELEASED ||
+                        released_snapshot->expires_at.has_value() ||
+                        released_snapshot->version != expected_version + 1U)
+                    {
+                        failClosed("Registry reported executor-health release without the expected committed version.");
+
+                        return result;
+                    }
+
+                    // Registry release is confirmed.
+                    // Retire the local restriction state.
+                    executor_health_release_expected_version_.reset();
+                    executor_health_cooldown_until_.reset();
+                    executor_health_restriction_id_.reset();
+
+                    consecutive_unhealthy_executor_observations_ = 0;
+
+                    executor_health_restriction_state_ = ExecutorHealthRestrictionState::INACTIVE;
+
+                    // Important: do not clear this latch here.
+                    // A subsequent advancement must obtain a fresh
+                    // HEALTHY observation before dispatch resumes.
+                    executor_health_dispatch_blocked_ = true;
+
+                    return result;
+                }
+
+                default:
+                {
+                    failClosed("Restriction Registry did not confirm executor-health release.");
+
+                    return result;
+                }
+            }
+        }
+        catch (...)
+        {
+            // Do not assume that an exception means the Registry
+            // transaction was not submitted. Preserve the local
+            // block and fail closed; never blindly resubmit release.
+            failClosed("Exception occurred during executor-health cooldown reassessment or Registry release.");
+
+            return result;
+        }
+    }
+
+    if (executor_health_dispatch_blocked_)
+    {
+        // Reconciliation has already been processed above.
+        // Do not hand off any new execution attempts.
+        return result;
+    }
+
     // Step 6: Process confirmed barriers in deterministic order.
     //
     // Each confirmed barrier is a one-time handoff.
@@ -9200,17 +10008,23 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
             return result;
         }
 
-        if (*attempt_count_result != 1)
+        const std::size_t attempt_count = static_cast<std::size_t>(*attempt_count_result);
+
+        const bool attempt_count_valid = attempt_count > 0U && attempt_count <= static_cast<std::size_t>(
+        std::numeric_limits<std::uint32_t>::max()) && attempt_count == static_cast<std::size_t>(attempt_number);
+
+        if (!attempt_count_valid)
         {
-            recordBarrierInvariantFailure(
-                operation_id,
-                attempt_id,
-                LifecycleState::READY,
-                std::nullopt,
-                "Initial execution requires exactly one registered attempt.");
+           recordBarrierInvariantFailure(
+                 operation_id,
+                 attempt_id,
+                 LifecycleState::READY,
+                 std::nullopt,
+                 "Confirmed pre-execution barrier does not match the "
+                 "Operation's registered Attempt count.");
 
             return result;
-        }
+       }
 
         // Step 6.3: Retrieve and validate the first attempt.
 
@@ -9250,7 +10064,6 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
         if (attempt_snapshot.operation_id != operation_id ||
             attempt_snapshot.attempt_id != attempt_id ||
             attempt_snapshot.attempt_number != attempt_number ||
-            attempt_snapshot.attempt_number != 1 ||
             attempt_snapshot.status != ExecutionStatus::NOT_STARTED)
         {
             recordBarrierInvariantFailure(
@@ -9258,7 +10071,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                 attempt_id,
                 LifecycleState::READY,
                 attempt_snapshot.status,
-                "Initial execution attempt does not match its confirmed barrier.");
+                "Execution Attempt does not match its confirmed pre-execution barrier.");
 
             return result;
         }
@@ -9984,5 +10797,198 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
        }
        return result;
   }
+
+ void RuntimeController::advanceExecutorHealthRestriction(const RestrictionEventTransactionResolutionResult& resolution) noexcept
+    {
+         auto failClosed = [&](ExecutorHealthRestrictionState failure_state, const char* reason) noexcept
+         {
+              executor_health_restriction_state_ = failure_state;
+              executor_health_dispatch_blocked_ = true;
+
+              try
+              {
+                   (void)activateRuntimeCoordinationHold(reason);
+              }
+              catch (...)
+              {
+                    runtime_coordination_hold_active_ = true;
+              }
+          };
+
+          try
+          {
+              if (!executor_health_restriction_id_.has_value())
+              {
+                  if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::REGISTRATION_PENDING ||
+                      executor_health_restriction_state_ == ExecutorHealthRestrictionState::RELEASE_PENDING)
+                  {
+                      failClosed(ExecutorHealthRestrictionState::REGISTRATION_FAILED, "Executor-health transaction has no retained restriction ID.");
+                  }
+
+                  return;
+              }
+
+              const RestrictionId& restriction_id = executor_health_restriction_id_.value();
+
+              const auto unresolved_iterator = std::find_if(resolution.unresolved_transactions.begin(), resolution.unresolved_transactions.end(),
+              [&](const RestrictionEventTransactionResolution& transaction)
+              {
+                   return transaction.restriction_id == restriction_id;
+              }
+           );
+
+           const bool transaction_unresolved = unresolved_iterator != resolution.unresolved_transactions.end();
+
+           const auto is_waiting_issue = [&]()
+           {
+               if (!transaction_unresolved)
+               {
+                   return false;
+               }
+
+               switch (unresolved_iterator->issue)
+               {
+                    case RestrictionEventTransactionIssue::PENDING:
+                    case RestrictionEventTransactionIssue::OUTCOME_UNKNOWN:
+                    case RestrictionEventTransactionIssue::EVENT_NOT_FOUND:
+                         return true;
+
+                    default:
+                        return false;
+               }
+            };
+
+            const auto is_terminal_issue = [&]()
+            {
+               if (!transaction_unresolved)
+               {
+                   return false;
+               }
+
+               switch (unresolved_iterator->issue)
+               {
+                    case RestrictionEventTransactionIssue::TERMINAL_FAILURE:
+                    case RestrictionEventTransactionIssue::STATE_CONFLICT:
+                    case RestrictionEventTransactionIssue::SUBMISSION_FAILED:
+                    case RestrictionEventTransactionIssue::INVALID_EVENT:
+                    case RestrictionEventTransactionIssue::EVENT_ID_CONFLICT:
+                          return true;
+
+                    default:
+                         return false;
+               }
+            };
+
+            // Resolve a previously pending registration.
+            if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::REGISTRATION_PENDING)
+            {
+                if (is_waiting_issue())
+                {
+                    // Keep the local block. The original transaction
+                    // remains unresolved; do not submit another one.
+                    return;
+                }
+
+                if (is_terminal_issue())
+                {
+                    failClosed(ExecutorHealthRestrictionState::REGISTRATION_FAILED, "Executor-health registration transaction failed.");
+
+                    return;
+                }
+
+                if (transaction_unresolved)
+                {
+                    failClosed(ExecutorHealthRestrictionState::REGISTRATION_FAILED, "Executor-health registration returned an unrecognized transaction issue.");
+
+                    return;
+                }
+
+                const auto restriction = restriction_registry_.getRestriction(restriction_id);
+
+                if (!restriction.has_value() ||
+                    restriction->restriction_id != restriction_id ||
+                    restriction->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                    restriction->status != RestrictionStatus::ACTIVE ||
+                    restriction->expires_at.has_value() ||
+                    restriction->version != 1U)
+                {
+                    failClosed( ExecutorHealthRestrictionState::REGISTRATION_FAILED,"Pending executor-health registration could not be confirmed.");
+
+                    return;
+                }
+
+                 executor_health_restriction_state_ = ExecutorHealthRestrictionState::ACTIVE;
+
+                return;
+            }
+
+           // Resolve a previously pending release.
+           if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::RELEASE_PENDING)
+           {
+               if (!executor_health_release_expected_version_.has_value())
+               {
+                    failClosed(ExecutorHealthRestrictionState::RELEASE_FAILED, "Pending executor-health release has no retained Registry version.");
+
+                     return;
+                }
+
+                const std::uint64_t expected_version = executor_health_release_expected_version_.value();
+
+                if (expected_version == std::numeric_limits<std::uint64_t>::max())
+                {
+                     failClosed(ExecutorHealthRestrictionState::RELEASE_FAILED, "Executor-health release retained an exhausted Registry version.");
+
+                     return;
+                }
+
+                if (is_waiting_issue())
+                {
+                     return;
+                }
+
+                if (is_terminal_issue() || transaction_unresolved)
+                {
+                    failClosed(ExecutorHealthRestrictionState::RELEASE_FAILED, "Executor-health release transaction could not be confirmed.");
+
+                    return;
+                }
+
+                const auto restriction = restriction_registry_.getRestriction(restriction_id);
+
+                if (!restriction.has_value() ||
+                    restriction->restriction_id != restriction_id ||
+                    restriction->restriction_type != RestrictionType::EXECUTOR_HEALTH ||
+                    restriction->status != RestrictionStatus::RELEASED ||
+                    restriction->expires_at.has_value() ||
+                    restriction->version != expected_version + 1U)
+                {
+                    failClosed(ExecutorHealthRestrictionState::RELEASE_FAILED, "Pending executor-health release failed final Registry verification.");
+
+                    return;
+                }
+
+                // Registry release is now confirmed.
+                // Retire the local restriction state, but retain the
+                // dispatch block until the next health observation.
+                executor_health_release_expected_version_.reset();
+                executor_health_cooldown_until_.reset();
+                executor_health_restriction_id_.reset();
+                consecutive_unhealthy_executor_observations_ = 0;
+
+                executor_health_restriction_state_ = ExecutorHealthRestrictionState::INACTIVE;
+
+                executor_health_dispatch_blocked_ = true;
+
+                return;
+            }
+        }
+        catch (...)
+        {
+            const bool release_was_pending = executor_health_restriction_state_ == ExecutorHealthRestrictionState::RELEASE_PENDING;
+
+            failClosed(release_was_pending ? ExecutorHealthRestrictionState::RELEASE_FAILED : ExecutorHealthRestrictionState::REGISTRATION_FAILED,
+            "Exception while resolving an executor-health Registry transaction.");
+        }
+    }
 
 } // namespace runtime

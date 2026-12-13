@@ -53,4 +53,9 @@ std::optional<ExecutionResult> ActionExecutor::queryResult(const runtime::Operat
     return execution_port_.queryResult(operation_id, attempt_id);
 }
 
+ExecutorHealthStatus ActionExecutor::queryExecutorHealthStatus() const noexcept
+{
+    return execution_port_.queryExecutorHealthStatus();
+}
+
 } // namespace runtime::execution

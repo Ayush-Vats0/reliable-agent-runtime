@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <cstdint>
 
 namespace runtime
 {
@@ -18,6 +19,11 @@ struct ActionProcessingResult final
     std::optional<OperationId> operation_id{};
 
     std::vector<std::string> reason_codes{};
+
+    // Minimum time before the next executor-health reassessment.
+    // Zero means reassessment is due, not that admission is guaranteed.
+    std::optional<std::uint32_t> cooldown_remaining_seconds{};
+
 };
 
 } // namespace runtime

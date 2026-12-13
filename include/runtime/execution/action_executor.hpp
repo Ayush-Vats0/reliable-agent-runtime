@@ -33,6 +33,9 @@ public:
         return &execution_port_ == &execution_port;
     }
 
+    [[nodiscard]]
+    ExecutorHealthStatus queryExecutorHealthStatus() const noexcept;
+
 private:
     EnvironmentExecutionPort& execution_port_;
 };

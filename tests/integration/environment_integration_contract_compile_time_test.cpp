@@ -1,7 +1,6 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
-
 #include "runtime/environment/environment_integration.hpp"
 #include "runtime/environment/environment_validator.hpp"
 #include "runtime/execution/environment_execution_port.hpp"
@@ -44,9 +43,10 @@ static_assert(std::is_same_v<decltype(std::declval<const EnvironmentIntegration&
 static_assert(std::is_same_v<decltype(std::declval<const EnvironmentIntegration&>().verifier()), const EnvironmentVerifier&>);
 
 // Verify the Warehouse factory's public creation contract.
-using ExpectedFactorySignature = std::shared_ptr<const EnvironmentIntegration> (*)(std::shared_ptr<WarehouseSimulator>);
+using ExpectedInjectedFactorySignature = std::shared_ptr<const EnvironmentIntegration> (*)(std::shared_ptr<WarehouseSimulator>,
+      std::shared_ptr<EnvironmentExecutionPort>);
 
-static_assert(std::is_same_v<decltype(&WarehouseEnvironmentIntegrationFactory::create), ExpectedFactorySignature>);
+static_assert(std::is_same_v<decltype(&WarehouseEnvironmentIntegrationFactory::createWithExecutionPort), ExpectedInjectedFactorySignature>);
 
 // RuntimeController must accept the aggregate as shared ownership.
 static_assert(std::is_constructible_v<

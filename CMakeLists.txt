@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.16)
 
 project(ReliableAgentRuntime
@@ -103,6 +102,45 @@ add_library(tests OBJECT
     tests/runtime_controller/late_resolution_result_compile_time_test.cpp
     tests/event_logger/late_resolution_warning_event_compile_time_test.cpp
 )
+
+
+include(CTest)
+
+if(BUILD_TESTING)
+
+    add_executable(runtime_behavioral_tests
+        tests/behavioral/test_main.cpp
+        tests/behavioral/warehouse/warehouse_simulator_behavior_test.cpp
+        tests/behavioral/event_logger/event_logger_behavior_test.cpp
+        tests/behavioral/admission_control/admission_control_behavior_test.cpp
+        tests/behavioral/recovery/recovery_policy_behavior_test.cpp
+        tests/behavioral/recovery/reconciliation_coordinator_behavior_test.cpp
+        tests/integration/runtime_controller_integration_test.cpp
+    )
+
+    target_include_directories(runtime_behavioral_tests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+    )
+
+    target_compile_features(runtime_behavioral_tests
+        PRIVATE
+            cxx_std_17
+    )
+
+    target_link_libraries(runtime_behavioral_tests
+        PRIVATE
+            runtime
+    )
+
+    add_test(
+        NAME runtime_behavioral_tests
+        COMMAND runtime_behavioral_tests
+    )
+
+endif()
+
 
 target_include_directories(tests
     PRIVATE

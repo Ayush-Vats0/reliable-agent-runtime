@@ -30,6 +30,7 @@
 #include "runtime/recovery/recovery_decision.hpp"
 #include "runtime/event_logger/late_resolution_warning_event.hpp"
 #include "runtime/event_logger/event_statuses.hpp"
+#include "runtime/event_logger/operation_attempt_disposition_event.hpp"
 #include <string>
 #include <optional>
 #include <utility>
@@ -4865,6 +4866,138 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
          return true;
      };
 
+           // Create and retain exactly one disposition event for an
+    // authoritative Attempt disposition.
+    //
+    // This helper does not submit the event. Submission and
+    // reconciliation are handled by the advancement pipeline.
+
+    auto retainAttemptDispositionEvent =
+    [&](Operation* operation,
+        const OperationId& operation_id,
+        const AttemptId& attempt_id,
+        std::uint32_t attempt_number,
+        ExecutionStatus expected_execution_status,
+        std::optional<verification::VerificationOutcome> expected_verification_outcome,
+        LifecycleState expected_lifecycle_state) -> bool
+    {
+        // Step 1: Build an unambiguous composite identity key.
+        std::string operation_value;
+        std::string attempt_value;
+        std::string disposition_key;
+
+        try
+        {
+            operation_value = operation_id.getValue();
+            attempt_value = attempt_id.getValue();
+
+            disposition_key =
+                std::to_string(operation_value.size()) + ":" +
+                operation_value +
+                attempt_value;
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        // Step 2: Reject an existing identity.
+        // A repeated request must not create another EventId.
+        if (pending_attempt_disposition_events_.find(disposition_key) !=
+            pending_attempt_disposition_events_.end())
+        {
+            return false;
+        }
+
+        // Step 3: Obtain the authoritative Operation snapshot.
+        if (operation == nullptr)
+        {
+            return false;
+        }
+
+        std::optional<OperationSnapshot> snapshot;
+
+        try
+        {
+           snapshot.emplace(operation->createSnapshot());
+        }
+        catch (...)
+        {
+           return false;
+        }
+        // Step 4: Validate the authoritative Operation identity
+        // and resulting lifecycle state.
+        if (snapshot->operation_id != operation_id || snapshot->lifecycle_state != expected_lifecycle_state || attempt_number == 0U)
+        {
+            return false;
+        }
+        // Step 5: Locate and validate the exact Attempt.
+        const ExecutionAttemptSnapshot* matched_attempt = nullptr;
+
+        for (const ExecutionAttemptSnapshot& attempt : snapshot->attempts)
+        {
+            if (attempt.attempt_id == attempt_id)
+            {
+                if (matched_attempt != nullptr)
+                {
+                    return false;
+                }
+
+                matched_attempt = &attempt;
+            }
+        }
+
+        if (matched_attempt == nullptr ||
+            matched_attempt->operation_id != operation_id ||
+            matched_attempt->attempt_number != attempt_number ||
+            matched_attempt->status != expected_execution_status ||
+            matched_attempt->verification_outcome != expected_verification_outcome)
+        {
+            return false;
+        }
+
+        // Step 6: Create the immutable PendingEvent.
+        std::optional<PendingEvent> pending_event;
+
+        try
+        {
+            EventData event_data{
+                EventDomain::EXECUTION,
+                EventSource::RUNTIME_CONTROLLER,
+                OperationAttemptDispositionEvent{
+                    operation_id,
+                    attempt_id,
+                    attempt_number,
+                    matched_attempt->status,
+                    matched_attempt->verification_outcome,
+                    snapshot->lifecycle_state
+                }
+            };
+
+            pending_event.emplace(event_logger_service_.createEvent(std::move(event_data)));
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        // Step 7: Retain the exact PendingEvent.
+        try
+        {
+            const auto insertion = pending_attempt_disposition_events_.try_emplace(
+                disposition_key,
+                PendingAttemptDispositionEvent{
+                    std::move(*pending_event)
+                });
+
+            return insertion.second;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    };
+
     // Shared verification processing for normal execution and
     // reconciliation-confirmed execution success.
     //
@@ -5343,6 +5476,27 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
                 return std::nullopt;
             }
+
+            if (!retainAttemptDispositionEvent(
+                       operation,
+                       operation_id,
+                       attempt_id,
+                       attempt_number,
+                       ExecutionStatus::SUCCEEDED,
+                       verification::VerificationOutcome::MATCH,
+                       LifecycleState::COMPLETED))
+            {
+                recordCoordinationFailure(
+                      operation_id,
+                      attempt_id,
+                      CoordinationFailureStage::VERIFICATION_RESULT_LIFECYCLE_TRANSITION,
+                      LifecycleState::COMPLETED,
+                      ExecutionStatus::SUCCEEDED,
+                      "Runtime could not retain the confirmed-success Attempt disposition event.",
+                      verification::VerificationOutcome::MATCH);
+
+                 return std::nullopt;
+            }
         }
 
         return retained_verification_result.outcome();
@@ -5793,6 +5947,253 @@ auto retainApprovedRetryBarrier = [&](
     return true;
 };
 
+
+enum class ConfirmedFailureRecoveryResult
+{
+    RETRY_PREPARED,
+    FAILED_FINALIZED,
+    COORDINATION_FAILURE
+};
+
+auto processConfirmedExecutionFailureRecovery = [&](
+    Operation* operation,
+    const OperationId& operation_id,
+    const AttemptId& attempt_id,
+    std::uint32_t attempt_number,
+    const execution::ExecutionResult& execution_result,
+    CoordinationFailureStage failure_stage) -> ConfirmedFailureRecoveryResult
+{
+    const auto fail = [&](const std::string& detail,
+                          LifecycleState expected_lifecycle = LifecycleState::RECOVERING) -> ConfirmedFailureRecoveryResult
+    {
+        recordCoordinationFailure(
+            operation_id,
+            attempt_id,
+            failure_stage,
+            expected_lifecycle,
+            ExecutionStatus::FAILED,
+            detail,
+            verification::VerificationOutcome::NOT_APPLICABLE);
+
+        return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+    };
+
+    // 1. Validate the Operation and authoritative execution evidence.
+    if (operation == nullptr ||
+        execution_result.operationId() != operation_id ||
+        execution_result.attemptId() != attempt_id ||
+        execution_result.outcome() != execution::ExecutionOutcome::CONFIRMED_FAILURE)
+    {
+        return fail("Confirmed-failure recovery received invalid Operation or execution evidence.");
+    }
+
+    const auto retry_safety = assessRetrySafety(
+        execution_result,
+        execution::ExecutionOutcome::CONFIRMED_FAILURE);
+
+    if (!retry_safety.has_value())
+    {
+        return fail("Confirmed-failure recovery could not establish retry safety.");
+    }
+
+    // 2. Validate the exact retained failed Attempt.
+    const auto attempt_result = invokeOperation([&]()
+    {
+        return operation->findAttempt(attempt_id);
+    }, operation_id, attempt_id, failure_stage,
+       LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+       "Attempt lookup threw during confirmed-failure recovery: ",
+       verification::VerificationOutcome::NOT_APPLICABLE);
+
+    if (!attempt_result.has_value())
+    {
+        return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+    }
+
+    if (!attempt_result->has_value())
+    {
+        return fail("Confirmed-failure recovery could not find the exact Attempt.");
+    }
+
+    const ExecutionAttemptSnapshot& attempt = **attempt_result;
+
+    if (attempt.operation_id != operation_id ||
+        attempt.attempt_id != attempt_id ||
+        attempt.attempt_number != attempt_number ||
+        attempt.status != ExecutionStatus::FAILED ||
+        !attempt.verification_outcome.has_value() ||
+        *attempt.verification_outcome !=
+            verification::VerificationOutcome::NOT_APPLICABLE)
+    {
+        return fail("Confirmed-failure recovery found inconsistent Attempt identity or retained outcomes.");
+    }
+
+    // 3. Validate the cumulative Attempt count.
+    const auto attempts_used = invokeOperation([&]()
+    {
+        return operation->getAttemptCount();
+    }, operation_id, attempt_id, failure_stage,
+       LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+       "Attempt count lookup threw during confirmed-failure recovery: ",
+       verification::VerificationOutcome::NOT_APPLICABLE);
+
+    if (!attempts_used.has_value())
+    {
+        return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+    }
+
+    if (*attempts_used == 0 || *attempts_used != static_cast<std::size_t>(attempt_number))
+    {
+        return fail("Operation Attempt count is inconsistent with the confirmed failed Attempt.");
+    }
+
+    // 4. Evaluate the confirmed failure through Recovery Policy.
+    std::optional<recovery::RecoveryDecision> recovery_decision;
+
+    try
+    {
+        const recovery::RecoveryDecisionContext recovery_context{
+            recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
+            *retry_safety,
+            static_cast<std::uint32_t>(*attempts_used)
+        };
+
+        recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
+    }
+    catch (const std::exception& exception)
+    {
+        return fail(
+            std::string("RecoveryPolicy::evaluate() threw during confirmed-failure recovery: ") +
+            exception.what());
+    }
+    catch (...)
+    {
+        return fail("RecoveryPolicy::evaluate() threw an unknown exception during confirmed-failure recovery.");
+    }
+
+    if (!recovery_decision.has_value())
+    {
+        return fail("Recovery Policy returned no decision during confirmed-failure recovery.");
+    }
+
+    // 5. Prepare an approved retry. Do not execute it here.
+    if (recovery_decision->decisionType() == recovery::RecoveryDecisionType::RETRY_APPROVED)
+    {
+        const auto new_attempt_id = prepareApprovedRetry(
+            operation,
+            operation_id,
+            attempt_id,
+            attempt_number,
+            execution_result,
+            execution::ExecutionOutcome::CONFIRMED_FAILURE,
+            *recovery_decision,
+            ExecutionStatus::FAILED,
+            verification::VerificationOutcome::NOT_APPLICABLE,
+            failure_stage);
+
+        if (!new_attempt_id.has_value())
+        {
+            return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+        }
+
+        if (!retainApprovedRetryBarrier(
+                operation,
+                operation_id,
+                *new_attempt_id))
+        {
+            return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+        }
+
+        if (!retainAttemptDispositionEvent(
+                     operation,
+                     operation_id,
+                     attempt_id,
+                     attempt_number,
+                     ExecutionStatus::FAILED,
+                     verification::VerificationOutcome::NOT_APPLICABLE,
+                     LifecycleState::READY))
+        {
+             return fail("Runtime could not retain the confirmed-failure Attempt disposition event.", LifecycleState::READY);
+        }
+
+        return ConfirmedFailureRecoveryResult::RETRY_PREPARED;
+    }
+
+    // 6. Reject unknown decisions. Only RETRY_REJECTED is terminal.
+    if (recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
+    {
+        return fail("Recovery Policy returned an unrecognized decision during confirmed-failure recovery.");
+    }
+
+    // 7. Finalize the logical Operation as FAILED.
+    LifecycleAuthorization failed_authorization{
+        operation_id,
+        LifecycleState::RECOVERING,
+        LifecycleState::FAILED,
+        OperationFailureKind::RECOVERY_NOT_PERMITTED,
+        "Recovery Policy rejected retry after confirmed execution failure."
+    };
+
+    const auto failed_transition = invokeOperation([&]()
+    {
+        return operation->tryTransitionLifecycleState(failed_authorization);
+    }, operation_id, attempt_id, failure_stage,
+       LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+       "Lifecycle transition to FAILED threw during confirmed-failure recovery: ",
+       verification::VerificationOutcome::NOT_APPLICABLE);
+
+    if (!failed_transition.has_value())
+    {
+        return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+    }
+
+    if (*failed_transition != LifecycleTransitionResult::TRANSITIONED)
+    {
+        return fail("Runtime could not transition the Operation from RECOVERING to FAILED.");
+    }
+
+    // 8. Validate the terminal Operation state and failure context.
+    const auto terminal_snapshot = invokeOperation([&]()
+    {
+        return operation->createSnapshot();
+    }, operation_id, attempt_id, failure_stage,
+       LifecycleState::FAILED, ExecutionStatus::FAILED,
+       "Operation snapshot lookup threw after confirmed-failure terminalization: ",
+       verification::VerificationOutcome::NOT_APPLICABLE);
+
+    if (!terminal_snapshot.has_value())
+    {
+        return ConfirmedFailureRecoveryResult::COORDINATION_FAILURE;
+    }
+
+    if (terminal_snapshot->operation_id != operation_id ||
+        terminal_snapshot->lifecycle_state != LifecycleState::FAILED ||
+        !terminal_snapshot->failure_kind.has_value() ||
+        *terminal_snapshot->failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED ||
+        !terminal_snapshot->failure_detail.has_value() ||
+        terminal_snapshot->failure_detail->empty())
+    {
+        return fail(
+            "Terminal Operation postcondition failed after Recovery Policy rejected retry.",
+            LifecycleState::FAILED);
+    }
+
+     if (!retainAttemptDispositionEvent(
+        operation,
+        operation_id,
+        attempt_id,
+        attempt_number,
+        ExecutionStatus::FAILED,
+        verification::VerificationOutcome::NOT_APPLICABLE,
+        LifecycleState::FAILED))
+     {
+        return fail("Runtime could not retain the terminal failed-Attempt disposition event.", LifecycleState::FAILED);
+     }
+
+    // The failed Attempt remains retained as FAILED / NOT_APPLICABLE.
+    return ConfirmedFailureRecoveryResult::FAILED_FINALIZED;
+};
+
     enum class MismatchRecoveryProcessingResult
     {
         FAILED_FINALIZED,
@@ -6147,7 +6548,28 @@ auto retainApprovedRetryBarrier = [&](
            return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
        }
 
-        return MismatchRecoveryProcessingResult::RETRY_PREPARED;
+        if (!retainAttemptDispositionEvent(
+                   operation,
+                   operation_id,
+                   attempt_id,
+                   attempt_number,
+                   ExecutionStatus::SUCCEEDED,
+                   verification::VerificationOutcome::MISMATCH,
+                   LifecycleState::READY))
+       {
+            recordCoordinationFailure(
+                  operation_id,
+                  attempt_id,
+                  failure_stage,
+                  LifecycleState::READY,
+                  ExecutionStatus::SUCCEEDED,
+                  "Runtime could not retain the mismatched Attempt disposition event.",
+                   verification::VerificationOutcome::MISMATCH);
+
+          return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+       }
+
+       return MismatchRecoveryProcessingResult::RETRY_PREPARED;
       }
 
       if (recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
@@ -6297,6 +6719,27 @@ auto retainApprovedRetryBarrier = [&](
             record_iterator->second.reconciliation_attempt_id.reset();
         }
 
+        if (!retainAttemptDispositionEvent(
+                    operation,
+                    operation_id,
+                    attempt_id,
+                    attempt_number,
+                    ExecutionStatus::SUCCEEDED,
+                    verification::VerificationOutcome::MISMATCH,
+                    LifecycleState::FAILED))
+       {
+              recordCoordinationFailure(
+                     operation_id,
+                     attempt_id,
+                     failure_stage,
+                     LifecycleState::FAILED,
+                     ExecutionStatus::SUCCEEDED,
+                     "Runtime could not retain the terminal mismatched-Attempt disposition event.",
+                     verification::VerificationOutcome::MISMATCH);
+
+              return MismatchRecoveryProcessingResult::COORDINATION_FAILURE;
+        }
+
         return MismatchRecoveryProcessingResult::FAILED_FINALIZED;
     };
 
@@ -6392,7 +6835,7 @@ auto retainApprovedRetryBarrier = [&](
         }
     }
 
-        // Step 1.1: Validate the consistency of the retained
+    // Step 1.1: Validate the consistency of the retained
     // late-resolution warning map and ordered index.
 
     std::unordered_set<std::string> ordered_warning_keys{};
@@ -6452,6 +6895,105 @@ auto retainApprovedRetryBarrier = [&](
             activateLoggerStateHold("Late-resolution warning map contains an inconsistent event identity.");
 
             return result;
+        }
+    }
+
+    // Step 1.2: Validate retained Attempt disposition-event integrity.
+
+    std::unordered_set<std::string> disposition_event_ids{};
+
+    disposition_event_ids.reserve(pending_attempt_disposition_events_.size());
+
+    for (const auto& [disposition_key, disposition] :
+         pending_attempt_disposition_events_)
+    {
+        const EventData& event_data = disposition.event.getData();
+
+        const auto* payload =
+            std::get_if<OperationAttemptDispositionEvent>(
+                &event_data.payload
+            );
+
+        if (event_data.domain != EventDomain::EXECUTION ||
+            event_data.source != EventSource::RUNTIME_CONTROLLER ||
+            payload == nullptr)
+        {
+            activateLoggerStateHold(
+                "Retained Attempt disposition event has an invalid "
+                "domain, source, or payload."
+            );
+
+            return result;
+        }
+
+        std::string expected_key;
+        std::string event_id;
+
+        try
+        {
+            const std::string operation_value = payload->operation_id.getValue();
+
+            const std::string attempt_value = payload->attempt_id.getValue();
+
+            expected_key =
+                std::to_string(operation_value.size()) + ":" +
+                operation_value +
+                attempt_value;
+
+            event_id = disposition.event.getEventId().getValue();
+        }
+        catch (...)
+        {
+            activateLoggerStateHold(
+                "Retained Attempt disposition event identity "
+                "could not be validated."
+            );
+
+            return result;
+        }
+
+        if (disposition_key != expected_key ||
+            payload->attempt_number == 0U ||
+            event_id.empty())
+        {
+            activateLoggerStateHold(
+                "Retained Attempt disposition event identity "
+                "does not match its Runtime map entry."
+            );
+
+            return result;
+        }
+
+        if (!disposition_event_ids.insert(event_id).second)
+        {
+            activateLoggerStateHold(
+                "Multiple Attempt disposition records contain "
+                "the same EventId."
+            );
+
+            return result;
+        }
+
+        switch (disposition.state)
+        {
+            case AttemptDispositionEventState::SUBMISSION_REQUIRED:
+            case AttemptDispositionEventState::APPEND_PENDING:
+            case AttemptDispositionEventState::APPEND_CONFIRMED:
+            case AttemptDispositionEventState::TERMINAL_FAILURE:
+            case AttemptDispositionEventState::LOGGER_STATE_ERROR:
+            {
+                break;
+            }
+
+            default:
+            {
+                activateLoggerStateHold(
+                    "Retained Attempt disposition event contains "
+                    "an unrecognized Runtime state."
+                );
+
+                return result;
+            }
         }
     }
 
@@ -6698,6 +7240,125 @@ auto retainApprovedRetryBarrier = [&](
         }
     }
 
+    // Step 2.2: Submit retained Attempt disposition events.
+    //
+    // The map is ordered by its composite OperationId/AttemptId key,
+    // giving deterministic traversal.
+    //
+    // Always submit the exact retained PendingEvent.
+    // Never generate a replacement EventId for an uncertain submission.
+
+    for (auto& disposition_entry : pending_attempt_disposition_events_)
+    {
+        PendingAttemptDispositionEvent& disposition = disposition_entry.second;
+
+        if (disposition.state != AttemptDispositionEventState::SUBMISSION_REQUIRED)
+        {
+            continue;
+        }
+
+        EventSubmissionResult submission_result{EventSubmissionStatus::SUBMISSION_FAILED};
+
+        try
+        {
+            submission_result = event_logger_service_.submit(disposition.event);
+        }
+        catch (...)
+        {
+            // The submission outcome is uncertain.
+            // Preserve the exact PendingEvent and retry it later.
+            disposition.state = AttemptDispositionEventState::SUBMISSION_REQUIRED;
+
+            return result;
+        }
+
+        switch (submission_result.status)
+        {
+            case EventSubmissionStatus::QUEUED:
+            case EventSubmissionStatus::ALREADY_QUEUED:
+            {
+                // Queue acceptance is not append confirmation.
+                disposition.state = AttemptDispositionEventState::APPEND_PENDING;
+
+                break;
+            }
+
+            case EventSubmissionStatus::SUBMISSION_FAILED:
+            {
+                // Retry the same retained PendingEvent later.
+                disposition.state = AttemptDispositionEventState::SUBMISSION_REQUIRED;
+
+                break;
+            }
+
+            case EventSubmissionStatus::ALREADY_APPENDED:
+            {
+                EventCompletionStatus completion_status{EventCompletionStatus::NOT_FOUND};
+
+                try
+                {
+                    completion_status =
+                        event_logger_service_.getCompletionStatus(
+                            disposition.event.getEventId()
+                        );
+                }
+                catch (...)
+                {
+                    disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+                    activateLoggerStateHold(
+                        "The Logger completion status could not be retrieved "
+                        "for an already-appended Attempt disposition event."
+                    );
+
+                    return result;
+                }
+
+                if (completion_status == EventCompletionStatus::APPENDED)
+                {
+                    disposition.state = AttemptDispositionEventState::APPEND_CONFIRMED;
+
+                    break;
+                }
+
+                disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold(
+                    "The Logger reported an inconsistent completion status "
+                    "for an already-appended Attempt disposition event."
+                );
+
+                return result;
+            }
+
+            case EventSubmissionStatus::INVALID_EVENT:
+            case EventSubmissionStatus::EVENT_ID_CONFLICT:
+            {
+                disposition.state = AttemptDispositionEventState::TERMINAL_FAILURE;
+
+                activateLoggerStateHold(
+                    "The Logger rejected an Attempt disposition event "
+                    "or reported an EventId conflict."
+                );
+
+                return result;
+            }
+
+            default:
+            {
+                disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold(
+                    "The Logger returned an unrecognized submission status "
+                    "for an Attempt disposition event."
+                );
+
+                return result;
+            }
+        }
+    }
+
+
     // Step 3: Reconcile the Logger FIFO head first.
 
     try
@@ -6921,7 +7582,106 @@ auto retainApprovedRetryBarrier = [&](
         }
     }
 
-    // Step 3.4: Retire only warnings whose append has been
+   // Step 3.4: Refresh completion states for retained
+    // Attempt disposition events.
+    //
+    // APPEND_CONFIRMED records remain permanently retained
+    // as deduplication evidence.
+    //
+    // Uncertain outcomes remain associated with the original
+    // PendingEvent and EventId.
+
+    for (auto& disposition_entry : pending_attempt_disposition_events_)
+    {
+        PendingAttemptDispositionEvent& disposition = disposition_entry.second;
+
+        if (disposition.state != AttemptDispositionEventState::APPEND_PENDING)
+        {
+            continue;
+        }
+
+        EventCompletionStatus completion_status{
+            EventCompletionStatus::NOT_FOUND
+        };
+
+        try
+        {
+            completion_status =
+                event_logger_service_.getCompletionStatus(
+                    disposition.event.getEventId()
+                );
+        }
+        catch (...)
+        {
+            disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+            activateLoggerStateHold(
+                "The Logger completion status could not be retrieved "
+                "while refreshing an Attempt disposition event."
+            );
+
+            return result;
+        }
+
+        switch (completion_status)
+        {
+            case EventCompletionStatus::APPENDED:
+            {
+                disposition.state = AttemptDispositionEventState::APPEND_CONFIRMED;
+
+                break;
+            }
+
+            case EventCompletionStatus::PENDING:
+            case EventCompletionStatus::OUTCOME_UNKNOWN:
+            {
+                // The exact event remains retained.
+                // Its completion will be checked in a later advancement.
+                disposition.state = AttemptDispositionEventState::APPEND_PENDING;
+
+                break;
+            }
+
+            case EventCompletionStatus::NOT_FOUND:
+            {
+                disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold(
+                    "The Logger could not find a retained Attempt "
+                    "disposition event."
+                );
+
+                return result;
+            }
+
+            case EventCompletionStatus::TERMINAL_FAILURE:
+            {
+                disposition.state = AttemptDispositionEventState::TERMINAL_FAILURE;
+
+                activateLoggerStateHold(
+                    "The Logger reported terminal append failure "
+                    "for an Attempt disposition event."
+                );
+
+                return result;
+            }
+
+            default:
+            {
+                disposition.state = AttemptDispositionEventState::LOGGER_STATE_ERROR;
+
+                activateLoggerStateHold(
+                    "The Logger returned an unrecognized completion status "
+                    "for an Attempt disposition event."
+                );
+
+                return result;
+            }
+        }
+    }
+
+
+    // Step 3.5: Retire only warnings whose append has been
     // positively confirmed by the Event Logger.
     //
     // Warnings with uncertain or failed outcomes remain retained
@@ -6954,7 +7714,7 @@ auto retainApprovedRetryBarrier = [&](
         ++warning_order_iterator;
     }
 
-    // Step 3.5: Propagate terminal pre-execution append failures
+    // Step 3.6: Propagate terminal pre-execution append failures
     // to their Operations before retiring the barriers.
     //
     // A terminal barrier must never remain attached to an Operation
@@ -8749,248 +9509,45 @@ auto retainApprovedRetryBarrier = [&](
                         return result;
               }
 
-              // Evaluate the confirmed failure through Recovery Policy.
-              // Retry safety is derived from the authoritative ExecutionResult.
-              // The current Runtime path requires Recovery Policy to reject retry;
-             // approved-retry execution is not implemented yet.
-
-              const auto attempts_used = invokeOperation([&]()
-              {
-                      return operation->getAttemptCount();
-              }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
-                 "Attempt count lookup threw while evaluating Recovery Policy: ", verification::VerificationOutcome::NOT_APPLICABLE);
-
-              if (!attempts_used.has_value())
-              {
-                       return result;
-              }
-
-              if (*attempts_used == 0 || *attempts_used != static_cast<std::size_t>(attempt_number))
-              {
-                       recordCoordinationFailure(
-                               operation_id,
-                               attempt_id,
-                               CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                               LifecycleState::RECOVERING,
-                               ExecutionStatus::FAILED,
-                               "Operation attempt count is inconsistent with the confirmed failed Attempt.",
-                               verification::VerificationOutcome::NOT_APPLICABLE);
-
-                      return result;
-              }
-
-               std::optional<recovery::RecoveryDecision> recovery_decision;
-
-               try
-               {
-                      const recovery::RecoveryDecisionContext recovery_context{
-                            recovery::RecoveryFailureClass::CONFIRMED_EXECUTION_FAILURE,
-                            *retry_safety,
-                            static_cast<std::uint32_t>(*attempts_used) };
-
-                      recovery_decision.emplace(recovery_policy_.evaluate(recovery_context));
-                }
-                catch (const std::exception& exception)
-                {
-                      recordCoordinationFailure(
-                             operation_id,
-                             attempt_id,
-                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                             LifecycleState::RECOVERING,
-                             ExecutionStatus::FAILED,
-                             std::string("RecoveryPolicy::evaluate() threw: ") + exception.what(),
-                             verification::VerificationOutcome::NOT_APPLICABLE);
-
-                     return result;
-                }
-                catch (...)
-                {
-                     recordCoordinationFailure(
-                             operation_id,
-                             attempt_id,
-                             CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                             LifecycleState::RECOVERING,
-                             ExecutionStatus::FAILED,
-                             "RecoveryPolicy::evaluate() threw an unknown exception.",
-                             verification::VerificationOutcome::NOT_APPLICABLE);
-
-                      return result;
-               }
-
-               if (!recovery_decision.has_value())
-               {
-                    recordCoordinationFailure(
+             // Process the confirmed failure through the shared recovery path.
+            const ConfirmedFailureRecoveryResult recovery_result = processConfirmedExecutionFailureRecovery(
+                              operation,
                               operation_id,
                               attempt_id,
-                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                              LifecycleState::RECOVERING,
-                              ExecutionStatus::FAILED,
-                              "Recovery Policy returned no decision during confirmed-failure recovery.",
-                              verification::VerificationOutcome::NOT_APPLICABLE);
+                              attempt_number,
+                              *execution_result,
+                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING);
 
-                     return result;
-                }
-
-                if (recovery_decision->decisionType() == recovery::RecoveryDecisionType::RETRY_APPROVED)
-                {
-                     const auto new_attempt_id = prepareApprovedRetry(
-                                operation,
-                                operation_id,
-                                attempt_id,
-                                attempt_number,
-                                *execution_result,
-                                execution::ExecutionOutcome::CONFIRMED_FAILURE,
-                                *recovery_decision,
-                                ExecutionStatus::FAILED,
-                                verification::VerificationOutcome::NOT_APPLICABLE,
-                                CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING);
-
-                if (!new_attempt_id.has_value())
-                {
-                     return result;
-                }
-
-               // Retire the exact previous reconciliation target
-               // only after the new Attempt has been prepared.
-               const auto retry_record_iterator = operation_processing_records_.find(operation_id.getValue());
-
-               if (retry_record_iterator == operation_processing_records_.end() || !retry_record_iterator->second.reconciliation_attempt_id.has_value() ||
-                   *retry_record_iterator->second.reconciliation_attempt_id != attempt_id)
-               {
-                    recordCoordinationFailure(
-                           operation_id,
-                           attempt_id,
-                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                           LifecycleState::READY,
-                           ExecutionStatus::NOT_STARTED,
-                           "Approved retry could not retire the exact previous reconciliation target.",
-                           std::nullopt);
-
-                     return result;
-               }
-
-               retry_record_iterator->second.reconciliation_attempt_id.reset();
-
-                if (!retainApprovedRetryBarrier(
-                           operation,
-                           operation_id,
-                           *new_attempt_id))
-                {
-                     return result;
-                }
-
-               // Retry is prepared. Do not execute it in this branch.
-               break;
-               }
-
-               if (recovery_decision->decisionType() != recovery::RecoveryDecisionType::RETRY_REJECTED)
-               {
-                   recordCoordinationFailure(
-                         operation_id,
-                         attempt_id,
-                         CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                         LifecycleState::RECOVERING,
-                         ExecutionStatus::FAILED,
-                         "Recovery Policy returned an unrecognized decision during confirmed-failure recovery.",
-                         verification::VerificationOutcome::NOT_APPLICABLE);
-
-                    return result;
-                }
-
-             // Existing RETRY_REJECTED finalization follows unchanged.
-
-
-             // Retry is rejected. Finalize the Operation as FAILED.
-             //
-             // No new Attempt is created. The existing logical Operation and
-             // its confirmed failed Attempt remain available for inspection.
-
-             LifecycleAuthorization failed_authorization{
-                             operation_id,
-                             LifecycleState::RECOVERING,
-                             LifecycleState::FAILED,
-                             OperationFailureKind::RECOVERY_NOT_PERMITTED,
-                             "Recovery Policy rejected retry after confirmed execution failure."};
-
-             const auto failed_transition = invokeOperation([&]()
+            if (recovery_result == ConfirmedFailureRecoveryResult::COORDINATION_FAILURE)
             {
-                    return operation->tryTransitionLifecycleState(failed_authorization);
-            }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
-               "Lifecycle transition to FAILED threw: ", verification::VerificationOutcome::NOT_APPLICABLE);
-
-            if (!failed_transition.has_value())
-            {
-                    return result;
+                      return result;
             }
 
-            if (*failed_transition != LifecycleTransitionResult::TRANSITIONED)
-            {
-                    recordCoordinationFailure(
-                           operation_id,
-                           attempt_id,
-                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                           LifecycleState::RECOVERING,
-                           ExecutionStatus::FAILED,
-                           "Runtime could not transition the Operation from RECOVERING to FAILED.",
-                           verification::VerificationOutcome::NOT_APPLICABLE);
+           // Retire only this exact reconciliation target, and only after
+           // the shared recovery processing has reached a valid disposition.
+           const auto final_record_iterator = operation_processing_records_.find(operation_id.getValue());
 
-                     return result;
-            }
-
-           // Validate the terminal lifecycle and retained failure context.
-
-           const auto terminal_snapshot = invokeOperation([&]()
+           if (final_record_iterator == operation_processing_records_.end() || !final_record_iterator->second.reconciliation_attempt_id.has_value() ||
+           *final_record_iterator->second.reconciliation_attempt_id != attempt_id)
            {
-                    return operation->createSnapshot();
-           }, operation_id, attempt_id, CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING, LifecycleState::FAILED, ExecutionStatus::FAILED,
-               "Operation snapshot lookup threw after terminal failure: ", verification::VerificationOutcome::NOT_APPLICABLE);
+               recordCoordinationFailure(
+                     operation_id,
+                     attempt_id,
+                     CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
+                     recovery_result == ConfirmedFailureRecoveryResult::RETRY_PREPARED ? LifecycleState::READY : LifecycleState::FAILED,
+                     recovery_result == ConfirmedFailureRecoveryResult::RETRY_PREPARED ? ExecutionStatus::NOT_STARTED : ExecutionStatus::FAILED,
+                     "Confirmed-failure recovery could not retire its exact reconciliation target.", recovery_result == ConfirmedFailureRecoveryResult::RETRY_PREPARED
+                     ? std::nullopt : std::optional<verification::VerificationOutcome>{verification::VerificationOutcome::NOT_APPLICABLE});
 
-           if (!terminal_snapshot.has_value())
-           {
-                 return result;
+               return result;
            }
 
-           if (terminal_snapshot->lifecycle_state != LifecycleState::FAILED || !terminal_snapshot->failure_kind.has_value() ||
-               *terminal_snapshot->failure_kind != OperationFailureKind::RECOVERY_NOT_PERMITTED || !terminal_snapshot->failure_detail.has_value() ||
-               terminal_snapshot->failure_detail->empty())
-           {
-                 recordCoordinationFailure(
-                           operation_id,
-                           attempt_id,
-                           CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                           LifecycleState::FAILED,
-                           ExecutionStatus::FAILED,
-                           "Terminal Operation postcondition failed after Recovery Policy rejected retry.",
-                           verification::VerificationOutcome::NOT_APPLICABLE);
+           final_record_iterator->second.reconciliation_attempt_id.reset();
 
-                 return result;
-            }
+           // Retry preparation is complete, or the Operation is terminal.
+           // Do not execute a newly prepared Attempt in this reconciliation branch.
+           break;
 
-            // Retire the exact reconciliation target.
-            // The Operation is terminal, but its processing record remains
-            // retained for the lifetime of the registered Operation.
-            // Only the active reconciliation target is retired.
-
-            const auto final_record_iterator = operation_processing_records_.find(operation_id.getValue());
-
-             if (final_record_iterator == operation_processing_records_.end() || !final_record_iterator->second.reconciliation_attempt_id.has_value() ||
-                 *final_record_iterator->second.reconciliation_attempt_id != attempt_id)
-             {
-                    recordCoordinationFailure(
-                              operation_id,
-                              attempt_id,
-                              CoordinationFailureStage::RECONCILIATION_DISPOSITION_HANDLING,
-                              LifecycleState::FAILED,
-                              ExecutionStatus::FAILED,
-                              "Terminal failed Operation could not retire its exact reconciliation target.",
-                               verification::VerificationOutcome::NOT_APPLICABLE);
-
-                    return result;
-              }
-
-              final_record_iterator->second.reconciliation_attempt_id.reset();
-
-               break;
            }
 
             case recovery::ReconciliationDisposition::PENDING:
@@ -9534,7 +10091,6 @@ auto retainApprovedRetryBarrier = [&](
             );
 
             // Enter pending before invoking the Registry.
-            // Any exception will transition to REGISTRATION_FAILED.
             const RestrictionRegistrationResult registration_result = restriction_registry_.registerRestriction(authorization);
 
             switch (registration_result)
@@ -10793,6 +11349,105 @@ auto retainApprovedRetryBarrier = [&](
                  }
              }
         }
+         else if (retained_execution_result.outcome() == execution::ExecutionOutcome::CONFIRMED_FAILURE)
+         {
+             // Execution was conclusively unsuccessful.
+             // Verification is therefore NOT_APPLICABLE, not MISMATCH.
+
+             VerificationStatusUpdateAuthorization verification_authorization{
+                         operation_id,
+                         attempt_id,
+                         std::nullopt,
+                         verification::VerificationOutcome::NOT_APPLICABLE
+             };
+
+             const auto verification_update = invokeOperation([&]()
+             {
+                 return operation->tryUpdateVerificationOutcome(verification_authorization);
+                 }, operation_id, attempt_id, CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION, LifecycleState::RECOVERING,
+                 ExecutionStatus::FAILED, "Verification outcome update threw while processing CONFIRMED_FAILURE: ", std::nullopt);
+
+             if (!verification_update.has_value())
+             {
+                 return result;
+             }
+
+             if (*verification_update != VerificationOutcomeUpdateResult::UPDATED)
+             {
+                recordCoordinationFailure(
+                      operation_id,
+                      attempt_id,
+                      CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                      LifecycleState::RECOVERING,
+                      ExecutionStatus::FAILED,
+                      "Runtime could not set the failed Attempt verification outcome to NOT_APPLICABLE.");
+
+                return result;
+             }
+
+             // Validate the exact Attempt and both retained outcomes.
+             const auto finalized_attempt_result = invokeOperation([&]()
+             {
+                return operation->findAttempt(attempt_id);
+             }, operation_id, attempt_id, CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION, LifecycleState::RECOVERING, ExecutionStatus::FAILED,
+             "Attempt lookup threw after retaining NOT_APPLICABLE: ", verification::VerificationOutcome::NOT_APPLICABLE);
+
+             if (!finalized_attempt_result.has_value())
+             {
+                return result;
+             }
+
+             if (!finalized_attempt_result->has_value())
+             {
+                recordCoordinationFailure(
+                 operation_id,
+                 attempt_id,
+                 CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                 LifecycleState::RECOVERING,
+                 std::nullopt,
+                 "Confirmed-failure postcondition failed: Attempt was missing.",
+                 verification::VerificationOutcome::NOT_APPLICABLE);
+
+                 return result;
+             }
+
+             const ExecutionAttemptSnapshot& finalized_attempt = **finalized_attempt_result;
+
+             if (finalized_attempt.operation_id != operation_id ||
+                 finalized_attempt.attempt_id != attempt_id ||
+                 finalized_attempt.attempt_number != attempt_number ||
+                 finalized_attempt.status != ExecutionStatus::FAILED ||
+                 !finalized_attempt.verification_outcome.has_value() ||
+                 *finalized_attempt.verification_outcome != verification::VerificationOutcome::NOT_APPLICABLE)
+            {
+                 recordCoordinationFailure(
+                      operation_id,
+                      attempt_id,
+                      CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION,
+                      LifecycleState::RECOVERING,
+                      finalized_attempt.status,
+                      "Confirmed-failure postcondition failed: Attempt identity, FAILED status, or NOT_APPLICABLE outcome was inconsistent.",
+                      finalized_attempt.verification_outcome);
+
+                return result;
+           }
+
+           // Evaluate recovery, prepare a retry or finalize the Operation.
+           // The shared helper also retains the pre-execution barrier for
+           // an approved retry. It does not execute that retry.
+           const ConfirmedFailureRecoveryResult recovery_result = processConfirmedExecutionFailureRecovery(
+                          operation,
+                          operation_id,
+                          attempt_id,
+                          attempt_number,
+                          retained_execution_result,
+                          CoordinationFailureStage::EXECUTION_RESULT_POSTCONDITION_VALIDATION);
+
+           if (recovery_result == ConfirmedFailureRecoveryResult::COORDINATION_FAILURE)
+           {
+              return result;
+           }
+        }
 
        }
        return result;
@@ -10819,10 +11474,13 @@ auto retainApprovedRetryBarrier = [&](
           {
               if (!executor_health_restriction_id_.has_value())
               {
-                  if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::REGISTRATION_PENDING ||
-                      executor_health_restriction_state_ == ExecutorHealthRestrictionState::RELEASE_PENDING)
+                  if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::REGISTRATION_PENDING)
                   {
-                      failClosed(ExecutorHealthRestrictionState::REGISTRATION_FAILED, "Executor-health transaction has no retained restriction ID.");
+                     failClosed(ExecutorHealthRestrictionState::REGISTRATION_FAILED, "Pending executor-health registration has no retained restriction ID.");
+                  }
+                  else if (executor_health_restriction_state_ == ExecutorHealthRestrictionState::RELEASE_PENDING)
+                  {
+                     failClosed(ExecutorHealthRestrictionState::RELEASE_FAILED, "Pending executor-health release has no retained restriction ID.");
                   }
 
                   return;

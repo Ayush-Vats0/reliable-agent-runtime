@@ -101,6 +101,7 @@ add_library(tests OBJECT
     tests/execution/authoritative_execution_update_compile_time_test.cpp
     tests/runtime_controller/late_resolution_result_compile_time_test.cpp
     tests/event_logger/late_resolution_warning_event_compile_time_test.cpp
+    tests/event_logger/operation_attempt_disposition_event_compile_time_test.cpp
 )
 
 

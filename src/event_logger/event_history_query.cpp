@@ -27,6 +27,9 @@ bool matchesEventType(const EventPayload& payload, EventType event_type)
 
         case EventType::LATE_RESOLUTION_WARNING:
             return std::holds_alternative<LateResolutionWarningEvent>(payload);
+
+        case EventType::OPERATION_ATTEMPT_DISPOSITION:
+           return std::holds_alternative<OperationAttemptDispositionEvent>(payload);
     }
 
     return false;

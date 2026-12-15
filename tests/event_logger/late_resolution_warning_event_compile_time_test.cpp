@@ -28,7 +28,7 @@ static_assert(std::is_same_v<decltype(WarningEvent::verification_outcome), verif
 static_assert(std::is_same_v<decltype(WarningEvent::resulting_lifecycle_state), LifecycleState>, "resulting_lifecycle_state must use LifecycleState");
 
 // Verify the EventPayload contract.
-static_assert(std::variant_size_v<EventPayload> == 5, "EventPayload must contain five alternatives");
+static_assert(std::variant_size_v<EventPayload> == 6, "EventPayload must contain five alternatives");
 
 static_assert(std::is_same_v<std::variant_alternative_t<4, EventPayload>, LateResolutionWarningEvent>, "LateResolutionWarningEvent must be the fifth alternative");
 

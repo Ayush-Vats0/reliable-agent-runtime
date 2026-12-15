@@ -23,6 +23,8 @@
 #include "runtime/execution/environment_execution_port.hpp"
 #include "runtime/simulated_environment/warehouse_execution_port.hpp"
 #include "runtime/event_logger/late_resolution_warning_event.hpp"
+#include "runtime/simulated_environment/warehouse_execution_evidence.hpp"
+#include "runtime/event_logger/operation_attempt_disposition_event.hpp"
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -206,6 +208,336 @@ private:
     bool authoritative_update_released_{false};
 };
 
+class NonWarehouseExecutionEvidence final
+    : public execution::ExecutionEvidence
+{
+public:
+    NonWarehouseExecutionEvidence() = default;
+};
+
+class ControlledVerificationWarehouseExecutionPort final
+    : public execution::EnvironmentExecutionPort
+{
+public:
+    enum class EvidenceMode
+    {
+        MISMATCH,
+        MISSING,
+        INVALID_TYPE
+    };
+
+    ControlledVerificationWarehouseExecutionPort(
+        warehouse::WarehouseSimulator& simulator,
+        EvidenceMode evidence_mode)
+        : warehouse_execution_port_{simulator},
+          evidence_mode_{evidence_mode}
+    {
+    }
+
+    [[nodiscard]]
+    execution::ExecutionResult execute(const execution::ExecutionRequest& request) override
+    {
+        ++execution_call_count_;
+
+        return adaptResult(warehouse_execution_port_.execute(request));
+    }
+
+    [[nodiscard]]
+    std::optional<execution::ExecutionResult> queryResult(
+        const OperationId& operation_id,
+        const AttemptId& attempt_id) const override
+    {
+        ++query_call_count_;
+
+        const auto result = warehouse_execution_port_.queryResult(operation_id, attempt_id);
+
+        if (!result.has_value())
+        {
+            return std::nullopt;
+        }
+
+        return adaptResult(*result);
+    }
+
+    [[nodiscard]]
+    execution::ExecutorHealthStatus queryExecutorHealthStatus() const noexcept override
+    {
+        return warehouse_execution_port_.queryExecutorHealthStatus();
+    }
+
+    [[nodiscard]]
+    std::size_t executionCallCount() const noexcept
+    {
+        return execution_call_count_;
+    }
+
+    [[nodiscard]]
+    std::size_t queryCallCount() const noexcept
+    {
+        return query_call_count_;
+    }
+
+private:
+    [[nodiscard]]
+    execution::ExecutionResult adaptResult(const execution::ExecutionResult& result) const
+    {
+        std::shared_ptr<const execution::ExecutionEvidence> evidence;
+
+        switch (evidence_mode_)
+        {
+            case EvidenceMode::MISMATCH:
+            {
+                evidence =
+                    std::make_shared<warehouse::WarehouseInventoryEvidence>(
+                        "SKU-1",
+                        "LOCATION-A",
+                        6
+                    );
+
+                break;
+            }
+
+            case EvidenceMode::MISSING:
+            {
+                evidence.reset();
+                break;
+            }
+
+            case EvidenceMode::INVALID_TYPE:
+            {
+                evidence = std::make_shared<NonWarehouseExecutionEvidence>();
+
+                break;
+            }
+        }
+
+        return execution::ExecutionResult{
+            result.operationId(),
+            result.attemptId(),
+            result.outcome(),
+            std::move(evidence),
+            result.effectDisposition()
+        };
+    }
+
+    warehouse::WarehouseExecutionPort warehouse_execution_port_;
+
+    const EvidenceMode evidence_mode_;
+
+    std::size_t execution_call_count_{0};
+
+    mutable std::size_t query_call_count_{0};
+};
+
+class ControlledConfirmedFailureExecutionPort final
+    : public execution::EnvironmentExecutionPort
+{
+public:
+    [[nodiscard]]
+    execution::ExecutionResult execute(
+        const execution::ExecutionRequest& request) override
+    {
+        ++execution_call_count_;
+
+        return execution::ExecutionResult{
+            request.operationId(),
+            request.attemptId(),
+            execution::ExecutionOutcome::PENDING,
+            {},
+            execution::ExecutionEffectDisposition::EFFECT_UNKNOWN
+        };
+    }
+
+    [[nodiscard]]
+    std::optional<execution::ExecutionResult> queryResult(
+        const OperationId& operation_id,
+        const AttemptId& attempt_id) const override
+    {
+        ++query_call_count_;
+
+        return execution::ExecutionResult{
+            operation_id,
+            attempt_id,
+            execution::ExecutionOutcome::CONFIRMED_FAILURE,
+            {},
+            execution::ExecutionEffectDisposition::NO_EFFECT_CONFIRMED
+        };
+    }
+
+    [[nodiscard]]
+    execution::ExecutorHealthStatus queryExecutorHealthStatus() const noexcept override
+    {
+        return execution::ExecutorHealthStatus::HEALTHY;
+    }
+
+    [[nodiscard]]
+    std::size_t executionCallCount() const noexcept
+    {
+        return execution_call_count_;
+    }
+
+    [[nodiscard]]
+    std::size_t queryCallCount() const noexcept
+    {
+        return query_call_count_;
+    }
+
+private:
+    std::size_t execution_call_count_{0};
+    mutable std::size_t query_call_count_{0};
+};
+
+class FailOnceThenWarehouseExecutionPort final
+    : public execution::EnvironmentExecutionPort
+{
+public:
+    explicit FailOnceThenWarehouseExecutionPort(
+        warehouse::WarehouseSimulator& simulator)
+        : warehouse_execution_port_{simulator}
+    {
+    }
+
+    [[nodiscard]]
+    execution::ExecutionResult execute(
+        const execution::ExecutionRequest& request) override
+    {
+        ++execution_call_count_;
+
+        if (execution_call_count_ == 1)
+        {
+            first_operation_id_.emplace(request.operationId());
+            first_attempt_id_.emplace(request.attemptId());
+
+            return execution::ExecutionResult{
+                request.operationId(),
+                request.attemptId(),
+                execution::ExecutionOutcome::PENDING,
+                {},
+                execution::ExecutionEffectDisposition::EFFECT_UNKNOWN
+            };
+        }
+
+        return warehouse_execution_port_.execute(request);
+    }
+
+    [[nodiscard]]
+    std::optional<execution::ExecutionResult> queryResult(
+        const OperationId& operation_id,
+        const AttemptId& attempt_id) const override
+    {
+        ++query_call_count_;
+
+        if (first_operation_id_.has_value() &&
+            first_attempt_id_.has_value() &&
+            operation_id == *first_operation_id_ &&
+            attempt_id == *first_attempt_id_)
+        {
+            return execution::ExecutionResult{
+                operation_id,
+                attempt_id,
+                execution::ExecutionOutcome::CONFIRMED_FAILURE,
+                {},
+                execution::ExecutionEffectDisposition::NO_EFFECT_CONFIRMED
+            };
+        }
+
+        return warehouse_execution_port_.queryResult(
+            operation_id,
+            attempt_id
+        );
+    }
+
+    [[nodiscard]]
+    execution::ExecutorHealthStatus queryExecutorHealthStatus() const noexcept override
+    {
+        return execution::ExecutorHealthStatus::HEALTHY;
+    }
+
+    [[nodiscard]]
+    std::size_t executionCallCount() const noexcept
+    {
+        return execution_call_count_;
+    }
+
+private:
+    warehouse::WarehouseExecutionPort warehouse_execution_port_;
+
+    std::optional<OperationId> first_operation_id_;
+    std::optional<AttemptId> first_attempt_id_;
+
+    std::size_t execution_call_count_{0};
+    mutable std::size_t query_call_count_{0};
+};
+
+class DuplicateAttemptWarehouseExecutionPort final
+    : public execution::EnvironmentExecutionPort
+{
+public:
+    explicit DuplicateAttemptWarehouseExecutionPort(
+        warehouse::WarehouseSimulator& simulator)
+        : warehouse_execution_port_{simulator}
+    {
+    }
+
+    [[nodiscard]]
+    execution::ExecutionResult execute(const execution::ExecutionRequest& request) override
+    {
+        ++invocation_count_;
+
+        // First invocation performs the actual simulator operation.
+        const auto first_result = warehouse_execution_port_.execute(request);
+
+        // Second invocation uses the exact same OperationId,
+        // AttemptId, attempt number and validated action.
+        const auto duplicate_result = warehouse_execution_port_.execute(request);
+
+        same_receipt_ =
+            first_result.operationId() == duplicate_result.operationId() &&
+            first_result.attemptId() == duplicate_result.attemptId() &&
+            first_result.outcome() == duplicate_result.outcome() &&
+            first_result.effectDisposition() == duplicate_result.effectDisposition() &&
+            first_result.evidence() == duplicate_result.evidence();
+
+        return first_result;
+    }
+
+    [[nodiscard]]
+    std::optional<execution::ExecutionResult> queryResult(
+        const OperationId& operation_id,
+        const AttemptId& attempt_id) const override
+    {
+        return warehouse_execution_port_.queryResult(
+            operation_id,
+            attempt_id
+        );
+    }
+
+    [[nodiscard]]
+    execution::ExecutorHealthStatus queryExecutorHealthStatus() const noexcept override
+    {
+        return warehouse_execution_port_.queryExecutorHealthStatus();
+    }
+
+    [[nodiscard]]
+    std::size_t invocationCount() const noexcept
+    {
+        return invocation_count_;
+    }
+
+    [[nodiscard]]
+    bool sameReceiptReturned() const noexcept
+    {
+        return same_receipt_;
+    }
+
+private:
+    warehouse::WarehouseExecutionPort warehouse_execution_port_;
+
+    std::size_t invocation_count_{0};
+
+    bool same_receipt_{false};
+};
+
 class RuntimeFixture final
 {
 public:
@@ -326,6 +658,22 @@ public:
     }
 };
 
+ActionIntent makeReceiveIntent()
+{
+    return ActionIntent{
+        std::make_shared<warehouse::ReceiveStockAction>(
+            "SKU-1",
+            "LOCATION-A",
+            2
+        ),
+        std::make_shared<warehouse::InventoryQuantityExpectedOutcome>(
+            "SKU-1",
+            "LOCATION-A",
+            7
+        )
+    };
+}
+
 class ConflictingEventStorage final : public IEventStorage
 {
 public:
@@ -345,22 +693,180 @@ public:
     std::size_t append_calls{0};
 };
 
-ActionIntent makeReceiveIntent()
+void runVerificationExhaustionScenario(
+    ControlledVerificationWarehouseExecutionPort::EvidenceMode evidence_mode,
+    verification::VerificationOutcome expected_verification_outcome,
+    const std::function<void(RuntimeFixture&)>& after_unresolved = {})
 {
-    return ActionIntent{
-        std::make_shared<warehouse::ReceiveStockAction>(
-            "SKU-1",
-            "LOCATION-A",
-            2
-        ),
-        std::make_shared<warehouse::InventoryQuantityExpectedOutcome>(
-            "SKU-1",
-            "LOCATION-A",
-            7
-        )
-    };
-}
+    std::shared_ptr<ControlledVerificationWarehouseExecutionPort> controlled_port;
 
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&controlled_port, evidence_mode](
+            warehouse::WarehouseSimulator& simulator)
+            -> std::shared_ptr<execution::EnvironmentExecutionPort>
+        {
+            controlled_port =
+                std::make_shared<ControlledVerificationWarehouseExecutionPort>(
+                    simulator,
+                    evidence_mode
+                );
+
+            return controlled_port;
+        }
+    };
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port != nullptr);
+
+    // Submit the valid action.
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    // Process the pre-execution barrier and perform the actual action.
+    const AdvancePendingOperationsResult initial_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!initial_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(initial_advancement.execution_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        initial_advancement.execution_results.front().outcome() ==
+        execution::ExecutionOutcome::CONFIRMED_SUCCESS
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(initial_advancement.verification_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(initial_advancement.verification_results.front().outcome() == expected_verification_outcome);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 1);
+
+    // The action genuinely executed, even though verification could
+    // not establish the expected postcondition.
+    const auto quantity_after_execution = fixture.simulator->inventoryQuantity("SKU-1", "LOCATION-A");
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(quantity_after_execution.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(quantity_after_execution.value() == 7);
+
+    const auto reconciling_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciling_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciling_snapshot->lifecycle_state == LifecycleState::RECONCILING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciling_snapshot->attempts.size() == 1);
+
+    const AttemptId original_attempt_id = reconciling_snapshot->attempts.front().attempt_id;
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciling_snapshot->attempts.front().status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciling_snapshot->attempts.front().verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(*reconciling_snapshot->attempts.front().verification_outcome == expected_verification_outcome);
+
+    // Allow the configured three-query reconciliation budget to exhaust.
+    bool reached_unresolved = false;
+
+    for (int advancement = 0; advancement < 6; ++advancement)
+    {
+        const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+        if (snapshot->lifecycle_state == LifecycleState::UNRESOLVED)
+        {
+            reached_unresolved = true;
+            break;
+        }
+
+        const AdvancePendingOperationsResult result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reached_unresolved);
+
+    // Exactly the configured number of reconciliation queries occurred.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->queryCallCount() == 3);
+
+    // Reconciliation must never execute the action again.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 1);
+
+    const auto unresolved_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_snapshot->lifecycle_state == LifecycleState::UNRESOLVED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_snapshot->attempts.size() == 1);
+
+    const ExecutionAttemptSnapshot& unresolved_attempt = unresolved_snapshot->attempts.front();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_attempt.operation_id == operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_attempt.attempt_id == original_attempt_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_attempt.attempt_number == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_attempt.status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_attempt.verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(*unresolved_attempt.verification_outcome == expected_verification_outcome);
+
+    // Advance once more so any pending Registry event transaction
+    // can be resolved and the active restriction inspected.
+    const AdvancePendingOperationsResult hold_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!hold_advancement.coordination_failure.has_value());
+
+    const auto active_unresolved_holds =
+        fixture.restriction_registry.queryRestrictions(
+            RestrictionQuery{
+                RestrictionType::UNRESOLVED_OPERATION,
+                RestrictionStatus::ACTIVE
+            }
+        );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(active_unresolved_holds.size() == 1);
+
+    // Exhaustion must stop automatic reconciliation permanently
+    // for this retained target.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->queryCallCount() == 3);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 1);
+
+    const auto final_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->lifecycle_state == LifecycleState::UNRESOLVED);
+
+    if (after_unresolved)
+    {
+        after_unresolved(fixture);
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.front().attempt_id == original_attempt_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.front().status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.front().verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(*final_snapshot->attempts.front().verification_outcome == expected_verification_outcome);
+}
 
 } // namespace
 
@@ -453,6 +959,126 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_successful_warehouse_action_end_to_end)
     RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.storage.getSnapshot().size() >= 1);
 }
 
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_verification_mismatch_preserves_confirmed_execution_success)
+{
+    std::shared_ptr<ControlledVerificationWarehouseExecutionPort> controlled_port;
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&controlled_port](warehouse::WarehouseSimulator& simulator)
+        {
+            controlled_port =
+                std::make_shared<ControlledVerificationWarehouseExecutionPort>(simulator, ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISMATCH);
+
+            return controlled_port;
+        }
+    };
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    const AdvancePendingOperationsResult advancement_result = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!advancement_result.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(advancement_result.execution_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(advancement_result.verification_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        advancement_result.verification_results.front().outcome() ==
+        verification::VerificationOutcome::MISMATCH
+    );
+
+    const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->lifecycle_state == LifecycleState::FAILED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->attempts.size() == 1);
+
+    const ExecutionAttemptSnapshot& attempt = snapshot->attempts.front();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.operation_id == operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.attempt_number == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        *attempt.verification_outcome ==
+        verification::VerificationOutcome::MISMATCH
+    );
+
+    // The confirmed environment side effect occurred exactly once.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 1);
+
+    const auto final_quantity = fixture.simulator->inventoryQuantity("SKU-1", "LOCATION-A");
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_quantity.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_quantity.value() == 7);
+
+    // Advance again so the retained disposition event is submitted
+    // and appended through the shared Event Logger pipeline.
+    const auto disposition_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!disposition_advancement.coordination_failure.has_value());
+
+    const auto history = fixture.storage.getSnapshot();
+
+    std::size_t matching_disposition_count = 0;
+
+    for (const auto& record : history)
+    {
+        const auto& data = record.getEvent().getData();
+
+        if (data.domain != EventDomain::EXECUTION ||
+            data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            continue;
+        }
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition == nullptr ||
+            disposition->operation_id != operation_id)
+        {
+            continue;
+        }
+
+        ++matching_disposition_count;
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_id == attempt.attempt_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 1);
+
+        // Execution succeeded, even though verification did not.
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(
+            disposition->verification_outcome ==
+            verification::VerificationOutcome::MISMATCH);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->resulting_lifecycle_state == LifecycleState::FAILED);
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 1);
+
+}
 
 RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_admission_rejection_prevents_operation_creation)
 {
@@ -1808,4 +2434,652 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_late_authoritative_resolution_preserves
     RELIABLE_AGENT_RUNTIME_REQUIRE(active_cooldowns.front().expires_at.has_value());
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(active_cooldowns.front().expires_at.value() == fixture.clock.now() + std::chrono::seconds{30});
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(
+    runtime_verification_unable_to_verify_exhaustion_retains_unresolved_hold)
+{
+    runVerificationExhaustionScenario(
+        ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISSING,
+        verification::VerificationOutcome::UNABLE_TO_VERIFY
+    );
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(
+    runtime_verification_error_exhaustion_retains_unresolved_hold)
+{
+    runVerificationExhaustionScenario(
+        ControlledVerificationWarehouseExecutionPort::EvidenceMode::INVALID_TYPE,
+        verification::VerificationOutcome::ERROR
+    );
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_duplicate_attempt_id_does_not_repeat_warehouse_side_effect)
+{
+    std::shared_ptr<DuplicateAttemptWarehouseExecutionPort> duplicate_port;
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&duplicate_port](
+            warehouse::WarehouseSimulator& simulator)
+            -> std::shared_ptr<execution::EnvironmentExecutionPort>
+        {
+            duplicate_port = std::make_shared<DuplicateAttemptWarehouseExecutionPort>(simulator);
+
+            return duplicate_port;
+        }
+    };
+
+    // Initial inventory.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        fixture.simulator->inventoryQuantity(
+            "SKU-1",
+            "LOCATION-A"
+        ) == 5
+    );
+
+    // Submit the action normally through Runtime.
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    // Runtime advances through the normal pre-execution barrier and
+    // dispatches one genuine execution request to the adapter.
+    const AdvancePendingOperationsResult advancement_result =
+        fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!advancement_result.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(advancement_result.execution_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(advancement_result.verification_results.size() == 1);
+
+    // The adapter was called once by Runtime, but invoked the real
+    // WarehouseExecutionPort twice with the same AttemptId.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(duplicate_port->invocationCount() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(duplicate_port->sameReceiptReturned());
+
+    // The simulator must have received the stock only once.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        fixture.simulator->inventoryQuantity(
+            "SKU-1",
+            "LOCATION-A"
+        ) == 7
+    );
+
+    // The Operation must retain exactly one successful Attempt.
+    const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->lifecycle_state == LifecycleState::COMPLETED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->attempts.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->attempts.front().attempt_number == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot->attempts.front().status == ExecutionStatus::SUCCEEDED);
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_returns_structured_operation_result_and_applicable_cooldown)
+{
+    RuntimeFixture fixture{"warehouse.receive_stock"};
+
+    fixture.simulator->setExecutorHealthStatus(execution::ExecutorHealthStatus::UNHEALTHY);
+
+    // Submit the first action normally.
+    const ActionProcessingResult initial_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        initial_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(initial_result.operation_id.has_value());
+
+    const OperationId operation_id = *initial_result.operation_id;
+
+    // Three consecutive unhealthy observations trigger the restriction.
+    for (int observation = 0; observation < 3; ++observation)
+    {
+        const auto advancement = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!advancement.coordination_failure.has_value());
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(advancement.execution_results.empty());
+    }
+
+    // Confirm the Registry registration transaction.
+    const auto confirmation = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!confirmation.coordination_failure.has_value());
+
+    const RestrictionQuery active_health_query{
+        RestrictionType::EXECUTOR_HEALTH,
+        RestrictionStatus::ACTIVE
+    };
+
+    const auto active_restrictions = fixture.restriction_registry.queryRestrictions(active_health_query);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(active_restrictions.size() == 1);
+
+    // The original Operation remains available as a structured result.
+    const auto operation_result = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->operation_id == operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->lifecycle_state == LifecycleState::READY);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->attempts.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->attempts.front().operation_id == operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->attempts.front().attempt_number == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_result->attempts.front().status == ExecutionStatus::NOT_STARTED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!operation_result->attempts.front().verification_outcome.has_value());
+
+    // Submit another valid action while the executor-health restriction
+    // is active. Runtime must return a structured HOLD response.
+    const ActionProcessingResult held_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.status == ActionProcessingStatus::ADMISSION_HOLD);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!held_result.operation_id.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.reason_codes.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        held_result.reason_codes.front() ==
+        "EXECUTOR_HEALTH_DISPATCH_BLOCKED"
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.cooldown_remaining_seconds.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.cooldown_remaining_seconds.value() == 60U);
+
+    // The cooldown is a reassessment estimate, not an admission promise.
+    // The held request must not create an Operation or execute an action.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.operation_registry.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        fixture.simulator->inventoryQuantity(
+            "SKU-1",
+            "LOCATION-A"
+        ) == 5
+    );
+}
+
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_invalid_warehouse_action_is_rejected_before_operation_creation)
+{
+    RuntimeFixture fixture{"warehouse.receive_stock"};
+
+    const ActionIntent invalid_intent{
+        std::make_shared<warehouse::ReceiveStockAction>(
+            "SKU-1",
+            "LOCATION-A",
+            0
+        ),
+        std::make_shared<warehouse::InventoryQuantityExpectedOutcome>(
+            "SKU-1",
+            "LOCATION-A",
+            5
+        )
+    };
+
+    const ActionProcessingResult processing_result =
+        fixture.runtime_controller->processAction(invalid_intent);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::REQUEST_REJECTED
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!processing_result.operation_id.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        std::find(
+            processing_result.reason_codes.begin(),
+            processing_result.reason_codes.end(),
+            "WAREHOUSE_ACTION_QUANTITY_ZERO"
+        ) != processing_result.reason_codes.end()
+    );
+
+    // Invalid requests must not create or register an Operation.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.operation_registry.empty());
+
+    // No pre-execution event should be submitted.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.storage.getSnapshot().empty());
+
+    // The environment must remain unchanged.
+    const auto quantity =
+        fixture.simulator->inventoryQuantity(
+            "SKU-1",
+            "LOCATION-A"
+        );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(quantity.has_value());
+    RELIABLE_AGENT_RUNTIME_REQUIRE(quantity.value() == 5);
+}
+
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_confirmed_failure_retries_within_configured_attempt_limit)
+{
+    std::shared_ptr<ControlledConfirmedFailureExecutionPort> controlled_port;
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&controlled_port](
+            warehouse::WarehouseSimulator&)
+            -> std::shared_ptr<execution::EnvironmentExecutionPort>
+        {
+            controlled_port = std::make_shared<ControlledConfirmedFailureExecutionPort>();
+
+            return controlled_port;
+        }
+    };
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    bool reached_failed = false;
+
+    for (int advancement = 0; advancement < 20; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+
+        const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+        if (snapshot->lifecycle_state == LifecycleState::FAILED)
+        {
+            reached_failed = true;
+            break;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reached_failed);
+
+    const auto final_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->lifecycle_state == LifecycleState::FAILED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 3);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 3);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->queryCallCount() == 3);
+
+    for (std::size_t index = 0;
+         index < final_snapshot->attempts.size();
+         ++index)
+    {
+        const auto& attempt = final_snapshot->attempts[index];
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.operation_id == operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.attempt_number == index + 1);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.status == ExecutionStatus::FAILED);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.verification_outcome.has_value());
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(
+            *attempt.verification_outcome ==
+            verification::VerificationOutcome::NOT_APPLICABLE
+        );
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[0].attempt_id !=
+        final_snapshot->attempts[1].attempt_id
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[1].attempt_id !=
+        final_snapshot->attempts[2].attempt_id
+    );
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[0].attempt_id !=
+        final_snapshot->attempts[2].attempt_id
+    );
+
+    // The third Attempt exhausts the configured total-attempt limit.
+    // Runtime must not create or execute a fourth Attempt.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 3);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 3);
+}
+
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_unresolved_operation_hold_blocks_new_action)
+{
+    runVerificationExhaustionScenario(
+        ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISSING,
+        verification::VerificationOutcome::UNABLE_TO_VERIFY,
+        [](RuntimeFixture& fixture)
+        {
+            const std::size_t registered_operations_before = fixture.operation_registry.size();
+
+            const auto inventory_before =
+                fixture.simulator->inventoryQuantity(
+                    "SKU-1",
+                    "LOCATION-A"
+                );
+
+            const ActionProcessingResult held_result =
+                fixture.runtime_controller->processAction(
+                    makeReceiveIntent()
+                );
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                held_result.status ==
+                ActionProcessingStatus::ADMISSION_HOLD
+            );
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!held_result.operation_id.has_value());
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.reason_codes.size() == 1);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.reason_codes.front() == "UNRESOLVED_OPERATION_HOLD_ACTIVE");
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.operation_registry.size() == registered_operations_before);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                fixture.simulator->inventoryQuantity(
+                    "SKU-1",
+                    "LOCATION-A"
+                ) == inventory_before
+            );
+        }
+    );
+}
+
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_successful_attempt_creates_disposition_event)
+{
+    RuntimeFixture fixture{"warehouse.receive_stock"};
+
+    // Submit the action.
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    // First advancement: process the pre-execution barrier,
+    // execute the action, verify it, and create the disposition event.
+    const auto first_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!first_advancement.coordination_failure.has_value());
+
+    const auto operation_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_snapshot->lifecycle_state == LifecycleState::COMPLETED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(operation_snapshot->attempts.size() == 1);
+
+    const auto& attempt = operation_snapshot->attempts.front();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        *attempt.verification_outcome ==
+        verification::VerificationOutcome::MATCH);
+
+    // Second advancement: submit and append the retained
+    // Attempt disposition event.
+    const auto second_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!second_advancement.coordination_failure.has_value());
+
+    // Inspect authoritative append-only event history.
+    const auto history = fixture.storage.getSnapshot();
+
+    std::size_t matching_disposition_count = 0;
+
+    for (const auto& record : history)
+    {
+        const auto& event = record.getEvent();
+        const auto& data = event.getData();
+
+        if (data.domain != EventDomain::EXECUTION ||
+            data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            continue;
+        }
+
+        const auto* disposition =
+            std::get_if<OperationAttemptDispositionEvent>(
+                &data.payload);
+
+        if (disposition == nullptr ||
+            disposition->operation_id != operation_id)
+        {
+            continue;
+        }
+
+        ++matching_disposition_count;
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE( disposition->attempt_id == attempt.attempt_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 1);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->verification_outcome.has_value());
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(
+            *disposition->verification_outcome ==
+            verification::VerificationOutcome::MATCH);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(
+            disposition->resulting_lifecycle_state ==
+            LifecycleState::COMPLETED);
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 1);
+}
+
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_retry_creates_separate_attempt_disposition_events)
+{
+    std::shared_ptr<FailOnceThenWarehouseExecutionPort> controlled_port;
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&controlled_port](
+            warehouse::WarehouseSimulator& simulator)
+            -> std::shared_ptr<execution::EnvironmentExecutionPort>
+        {
+            controlled_port =
+                std::make_shared<FailOnceThenWarehouseExecutionPort>(
+                    simulator);
+
+            return controlled_port;
+        }
+    };
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    bool reached_completed = false;
+
+    for (int advancement = 0; advancement < 20; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+
+        const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+        if (snapshot->lifecycle_state == LifecycleState::COMPLETED)
+        {
+            reached_completed = true;
+            break;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reached_completed);
+
+    const auto final_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->lifecycle_state == LifecycleState::COMPLETED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 2);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 2);
+
+    const auto& first_attempt = final_snapshot->attempts[0];
+    const auto& second_attempt = final_snapshot->attempts[1];
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_attempt.operation_id == operation_id);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_attempt.operation_id == operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_attempt.attempt_number == 1);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_attempt.attempt_number == 2);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_attempt.attempt_id != second_attempt.attempt_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_attempt.status == ExecutionStatus::FAILED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_attempt.verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        *first_attempt.verification_outcome ==
+        verification::VerificationOutcome::NOT_APPLICABLE);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_attempt.status == ExecutionStatus::SUCCEEDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_attempt.verification_outcome.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        *second_attempt.verification_outcome ==
+        verification::VerificationOutcome::MATCH);
+
+    // Allow retained disposition events to be submitted and appended.
+    for (int advancement = 0; advancement < 10; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    const auto history = fixture.storage.getSnapshot();
+
+    std::size_t matching_disposition_count = 0;
+    bool first_disposition_found = false;
+    bool second_disposition_found = false;
+
+    for (const auto& record : history)
+    {
+        const auto& data = record.getEvent().getData();
+
+        if (data.domain != EventDomain::EXECUTION ||
+            data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            continue;
+        }
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition == nullptr || disposition->operation_id != operation_id)
+        {
+            continue;
+        }
+
+        ++matching_disposition_count;
+
+        if (disposition->attempt_id == first_attempt.attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!first_disposition_found);
+
+            first_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 1);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::FAILED);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::NOT_APPLICABLE);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->resulting_lifecycle_state ==
+                LifecycleState::READY);
+        }
+        else if (disposition->attempt_id == second_attempt.attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!second_disposition_found);
+
+            second_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 2);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::MATCH);
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->resulting_lifecycle_state ==
+                LifecycleState::COMPLETED);
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 2);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_disposition_found);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_disposition_found);
 }

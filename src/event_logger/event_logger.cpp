@@ -60,6 +60,16 @@ bool EventLogger::isValidEventData(const EventData& data) const noexcept
         return std::holds_alternative<LateResolutionWarningEvent>(data.payload);
     }
 
+    if (data.domain == EventDomain::EXECUTION)
+    {
+        if (data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+           return false;
+        }
+
+        return std::holds_alternative<OperationAttemptDispositionEvent>(data.payload);
+    }
+
     return false;
 }
 

@@ -110,6 +110,24 @@ private:
         LateResolutionWarningState state{LateResolutionWarningState::SUBMISSION_REQUIRED};
     };
 
+        enum class AttemptDispositionEventState
+    {
+        SUBMISSION_REQUIRED,
+        APPEND_PENDING,
+        APPEND_CONFIRMED,
+        TERMINAL_FAILURE,
+        LOGGER_STATE_ERROR
+    };
+
+    struct PendingAttemptDispositionEvent final
+    {
+        PendingEvent event;
+
+        AttemptDispositionEventState state{
+            AttemptDispositionEventState::SUBMISSION_REQUIRED
+        };
+    };
+
         enum class LateResolutionCooldownState
     {
         REGISTRATION_REQUIRED,
@@ -192,6 +210,10 @@ private:
     bool unresolved_operation_hold_active_{false};
     std::optional<RestrictionId> unresolved_operation_restriction_id_{};
     std::map<std::string, PendingLateResolutionWarning> pending_late_resolution_warnings_;
+     // One retained disposition event per Operation/Attempt identity.
+    // APPEND_CONFIRMED records remain retained as deduplication
+    // evidence for the lifetime of the RuntimeController.
+    std::map<std::string, PendingAttemptDispositionEvent> pending_attempt_disposition_events_;
     std::deque<std::string> pending_late_resolution_warning_order_;
     // One Registry restriction per terminal late-resolved Operation.
     // The local deadline independently enforces the cooldown while

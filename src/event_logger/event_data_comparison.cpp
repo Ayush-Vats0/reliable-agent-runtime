@@ -4,6 +4,8 @@
 #include "runtime/restriction_registry/restriction_released_event.hpp"
 #include "runtime/restriction_registry/restriction_expired_event.hpp"
 #include "runtime/event_logger/execution_authorization_intent_event.hpp"
+#include "runtime/event_logger/operation_attempt_disposition_event.hpp"
+
 namespace runtime
 {
 
@@ -57,6 +59,16 @@ bool lateResolutionWarningEventEquals(const LateResolutionWarningEvent& lhs, con
         && lhs.resulting_lifecycle_state == rhs.resulting_lifecycle_state;
 }
 
+bool operationAttemptDispositionEventEquals(const OperationAttemptDispositionEvent& lhs,  const OperationAttemptDispositionEvent& rhs)
+{
+    return lhs.operation_id == rhs.operation_id
+        && lhs.attempt_id == rhs.attempt_id
+        && lhs.attempt_number == rhs.attempt_number
+        && lhs.execution_status == rhs.execution_status
+        && lhs.verification_outcome == rhs.verification_outcome
+        && lhs.resulting_lifecycle_state == rhs.resulting_lifecycle_state;
+}
+
 } // namespace
 
 bool eventDataEquals(const EventData& lhs, const EventData& rhs)
@@ -99,6 +111,13 @@ bool eventDataEquals(const EventData& lhs, const EventData& rhs)
         const auto* right = std::get_if<LateResolutionWarningEvent>(&rhs.payload);
 
         return right != nullptr && lateResolutionWarningEventEquals(*left, *right);
+    }
+
+    if (const auto* left = std::get_if<OperationAttemptDispositionEvent>(&lhs.payload))
+    {
+        const auto* right = std::get_if<OperationAttemptDispositionEvent>(&rhs.payload);
+
+        return right != nullptr && operationAttemptDispositionEventEquals(*left, *right);
     }
 
     return false;

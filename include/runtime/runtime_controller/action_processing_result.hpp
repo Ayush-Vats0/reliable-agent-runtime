@@ -20,7 +20,7 @@ struct ActionProcessingResult final
 
     std::vector<std::string> reason_codes{};
 
-    // Minimum time before the next executor-health reassessment.
+    // Minimum time before the next admission reassessment.
     // Zero means reassessment is due, not that admission is guaranteed.
     std::optional<std::uint32_t> cooldown_remaining_seconds{};
 

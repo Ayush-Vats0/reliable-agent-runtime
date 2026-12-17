@@ -42,6 +42,7 @@
 #include <type_traits>
 #include <chrono>
 #include <limits>
+#include <iostream>
 
 namespace runtime
 {
@@ -2462,69 +2463,6 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
         }
     };
 
-    if (runtime_coordination_hold_active_)
-    {
-        result.status = ActionProcessingStatus::ADMISSION_HOLD;
-
-        result.reason_codes.push_back("RUNTIME_COORDINATION_HOLD_ACTIVE");
-
-        return result;
-    }
-
-    // Executor health is a Runtime-owned admission condition.
-    // The local block applies before Registry restriction activation
-    // and remains active while registration or release is unresolved.
-
-    if (executor_health_dispatch_blocked_ || executor_health_restriction_state_ != ExecutorHealthRestrictionState::INACTIVE)
-    {
-        result.status = ActionProcessingStatus::ADMISSION_HOLD;
-
-        result.reason_codes.push_back("EXECUTOR_HEALTH_DISPATCH_BLOCKED");
-
-        if (executor_health_cooldown_until_.has_value())
-        {
-            const TimePoint current_time = clock_.now();
-
-            const TimePoint& deadline = executor_health_cooldown_until_.value();
-
-            if (current_time >= deadline)
-            {
-                // Reassessment is due. This does not authorize admission.
-                result.cooldown_remaining_seconds = 0U;
-            }
-            else
-            {
-              // Round upward so the Agent is never told to retry
-              // earlier than the actual reassessment deadline.
-              const auto remaining_seconds = std::chrono::ceil<std::chrono::seconds>(deadline - current_time).count();
-
-              const std::uint64_t bounded_seconds = std::min<std::uint64_t>(static_cast<std::uint64_t>(remaining_seconds), std::numeric_limits<std::uint32_t>::max());
-
-              result.cooldown_remaining_seconds =  static_cast<std::uint32_t>(bounded_seconds);
-            }
-        }
-
-        return result;
-    }
-
-    if (late_resolution_cooldown_until_.has_value() && clock_.now() < late_resolution_cooldown_until_.value())
-    {
-        result.status = ActionProcessingStatus::ADMISSION_HOLD;
-
-        result.reason_codes.push_back("LATE_RESOLUTION_COOLDOWN_ACTIVE");
-
-        return result;
-    }
-
-    if (unresolved_operation_hold_active_)
-    {
-       result.status = ActionProcessingStatus::ADMISSION_HOLD;
-
-       result.reason_codes.push_back("UNRESOLVED_OPERATION_HOLD_ACTIVE");
-
-       return result;
-    }
-
     // Stage 1: Common ActionIntent envelope checks.
     if (!intent.actionPayload())
     {
@@ -2622,6 +2560,15 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
         return result;
     }
 
+    if (runtime_coordination_hold_active_)
+    {
+        result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+        result.reason_codes.push_back("RUNTIME_COORDINATION_HOLD_ACTIVE");
+
+        return result;
+    }
+
     // Unresolved expiration issues prevent the assessment
     // from being treated as successfully completed.
     if (!restriction_result.expiration_issues.empty())
@@ -2701,6 +2648,77 @@ ActionProcessingResult RuntimeController::processAction(const ActionIntent& inte
 
         return result;
      }
+
+    // Executor health is a Runtime-owned admission condition.
+    // The local block applies before Registry restriction activation
+    // and remains active while registration or release is unresolved.
+    if (executor_health_dispatch_blocked_ || executor_health_restriction_state_ != ExecutorHealthRestrictionState::INACTIVE)
+    {
+        result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+        result.reason_codes.push_back("EXECUTOR_HEALTH_DISPATCH_BLOCKED");
+
+        if (executor_health_cooldown_until_.has_value())
+        {
+            const TimePoint current_time = clock_.now();
+
+            const TimePoint& deadline = executor_health_cooldown_until_.value();
+
+            if (current_time >= deadline)
+            {
+                // Reassessment is due. This does not authorize admission.
+                result.cooldown_remaining_seconds = 0U;
+            }
+            else
+            {
+              // Round upward so the Agent is never told to retry
+              // earlier than the actual reassessment deadline.
+              const auto remaining_seconds = std::chrono::ceil<std::chrono::seconds>(deadline - current_time).count();
+
+              const std::uint64_t bounded_seconds = std::min<std::uint64_t>(static_cast<std::uint64_t>(remaining_seconds), std::numeric_limits<std::uint32_t>::max());
+
+              result.cooldown_remaining_seconds =  static_cast<std::uint32_t>(bounded_seconds);
+            }
+        }
+
+        return result;
+    }
+
+    if (late_resolution_cooldown_until_.has_value())
+    {
+       const TimePoint current_time = clock_.now();
+
+       const TimePoint& deadline = late_resolution_cooldown_until_.value();
+
+       if (current_time < deadline)
+       {
+           result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+           result.reason_codes.push_back("LATE_RESOLUTION_COOLDOWN_ACTIVE");
+
+           const auto remaining_seconds =
+               std::chrono::ceil<std::chrono::seconds>(
+                   deadline - current_time).count();
+
+           const std::uint64_t bounded_seconds =
+               std::min<std::uint64_t>(
+                   static_cast<std::uint64_t>(remaining_seconds),
+                   std::numeric_limits<std::uint32_t>::max());
+
+            result.cooldown_remaining_seconds = static_cast<std::uint32_t>(bounded_seconds);
+
+            return result;
+       }
+    }
+
+    if (unresolved_operation_hold_active_)
+    {
+       result.status = ActionProcessingStatus::ADMISSION_HOLD;
+
+       result.reason_codes.push_back("UNRESOLVED_OPERATION_HOLD_ACTIVE");
+
+       return result;
+    }
 
     // Enforce both the aggregate eligibility result and
     // the per-restriction blocking information.
@@ -4903,8 +4921,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
 
         // Step 2: Reject an existing identity.
         // A repeated request must not create another EventId.
-        if (pending_attempt_disposition_events_.find(disposition_key) !=
-            pending_attempt_disposition_events_.end())
+        if (pending_attempt_disposition_events_.find(disposition_key) != pending_attempt_disposition_events_.end())
         {
             return false;
         }
@@ -4990,7 +5007,7 @@ AdvancePendingOperationsResult RuntimeController::advancePendingOperations()
                     std::move(*pending_event)
                 });
 
-            return insertion.second;
+             return insertion.second;
         }
         catch (...)
         {
@@ -7765,8 +7782,8 @@ auto processConfirmedExecutionFailureRecovery = [&](
             return result;
         }
 
-        const OperationId& operation_id = event_payload->operation_id;
-        const AttemptId& attempt_id = event_payload->attempt_id;
+        const OperationId operation_id = event_payload->operation_id;
+        const AttemptId attempt_id = event_payload->attempt_id;
         const std::uint32_t attempt_number = event_payload->attempt_number;
 
         if (operation_id.getValue() != operation_key)
@@ -10437,8 +10454,8 @@ auto processConfirmedExecutionFailureRecovery = [&](
             return result;
         }
 
-        const OperationId& operation_id = event_payload->operation_id;
-        const AttemptId& attempt_id = event_payload->attempt_id;
+        const OperationId operation_id = event_payload->operation_id;
+        const AttemptId attempt_id = event_payload->attempt_id;
         const std::uint32_t attempt_number = event_payload->attempt_number;
 
         if (operation_id.getValue() != operation_key)

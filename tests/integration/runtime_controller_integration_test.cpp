@@ -674,6 +674,19 @@ ActionIntent makeReceiveIntent()
     };
 }
 
+ActionIntent makeInspectIntent()
+{
+    return ActionIntent{
+        std::make_shared<warehouse::InspectInventoryAction>(
+            "SKU-1",
+            "LOCATION-A"),
+        std::make_shared<warehouse::InventoryQuantityExpectedOutcome>(
+            "SKU-1",
+            "LOCATION-A",
+            5)
+    };
+}
+
 class ConflictingEventStorage final : public IEventStorage
 {
 public:
@@ -691,6 +704,120 @@ public:
     }
 
     std::size_t append_calls{0};
+};
+
+class ScriptedDispositionEventStorage final : public IEventStorage
+{
+public:
+    enum class Mode
+    {
+        FAIL_ONCE_THEN_COMMIT,
+        COMMIT_THEN_REPORT_UNKNOWN,
+        TERMINAL_CONFLICT
+    };
+
+    explicit ScriptedDispositionEventStorage(Mode mode)
+        : mode_{mode}
+    {
+    }
+
+    [[nodiscard]]
+    StorageAppendResult append(const EventRecord& candidate) override
+    {
+        const auto* disposition =
+            std::get_if<OperationAttemptDispositionEvent>(
+                &candidate.getEvent().getData().payload);
+
+        // All non-disposition events use the real storage unchanged.
+        if (disposition == nullptr)
+        {
+            return storage_.append(candidate);
+        }
+
+        ++disposition_append_calls_;
+
+        disposition_event_ids_.push_back(candidate.getEvent().getEventId().getValue());
+
+        switch (mode_)
+        {
+            case Mode::FAIL_ONCE_THEN_COMMIT:
+            {
+                if (disposition_append_calls_ == 1)
+                {
+                    return StorageAppendResult{StorageAppendStatus::DEFINITELY_NOT_COMMITTED};
+                }
+
+                return storage_.append(candidate);
+            }
+
+            case Mode::COMMIT_THEN_REPORT_UNKNOWN:
+            {
+                const StorageAppendResult actual_result = storage_.append(candidate);
+
+                if (actual_result.status == StorageAppendStatus::COMMITTED || actual_result.status == StorageAppendStatus::ALREADY_COMMITTED)
+                {
+                    // The event is genuinely stored, but the Logger
+                    // is deliberately not told that the append succeeded.
+                    return StorageAppendResult{StorageAppendStatus::OUTCOME_UNKNOWN};
+                }
+
+                return actual_result;
+            }
+
+            case Mode::TERMINAL_CONFLICT:
+            {
+                return StorageAppendResult{StorageAppendStatus::EVENT_ID_CONFLICT};
+            }
+        }
+
+        return StorageAppendResult{StorageAppendStatus::OUTCOME_UNKNOWN};
+    }
+
+    [[nodiscard]]
+    StoredEventQueryResult query(const PendingEvent& expected_event) const override
+    {
+        if (std::holds_alternative<OperationAttemptDispositionEvent>(expected_event.getData().payload))
+        {
+            ++disposition_query_calls_;
+        }
+
+        return storage_.query(expected_event);
+    }
+
+    [[nodiscard]]
+    EventHistorySnapshot getSnapshot() const
+    {
+        return storage_.getSnapshot();
+    }
+
+    [[nodiscard]]
+    std::size_t dispositionAppendCallCount() const noexcept
+    {
+        return disposition_append_calls_;
+    }
+
+    [[nodiscard]]
+    std::size_t dispositionQueryCallCount() const noexcept
+    {
+        return disposition_query_calls_;
+    }
+
+    [[nodiscard]]
+    const std::vector<std::string>& dispositionEventIds() const noexcept
+    {
+        return disposition_event_ids_;
+    }
+
+private:
+    Mode mode_;
+
+    InMemoryEventStorage storage_;
+
+    std::size_t disposition_append_calls_{0};
+
+    mutable std::size_t disposition_query_calls_{0};
+
+    std::vector<std::string> disposition_event_ids_;
 };
 
 void runVerificationExhaustionScenario(
@@ -866,6 +993,22 @@ void runVerificationExhaustionScenario(
     RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.front().verification_outcome.has_value());
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(*final_snapshot->attempts.front().verification_outcome == expected_verification_outcome);
+
+    // An unresolved verification result is not an authoritative
+    // final disposition. No Attempt disposition event may exist.
+    std::size_t unresolved_disposition_count = 0;
+
+    for (const auto& record : fixture.storage.getSnapshot())
+    {
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&record.getEvent().getData().payload);
+
+        if (disposition != nullptr && disposition->operation_id == operation_id)
+        {
+            ++unresolved_disposition_count;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_disposition_count == 0);
 }
 
 } // namespace
@@ -2333,6 +2476,22 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_late_authoritative_resolution_preserves
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_snapshot->attempts.front().status == ExecutionStatus::PENDING);
 
+    // Pending execution and unresolved outcome must not yet
+    // produce a final Attempt disposition event.
+    std::size_t unresolved_disposition_count = 0;
+
+    for (const auto& record : fixture.storage.getSnapshot())
+    {
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&record.getEvent().getData().payload);
+
+        if (disposition != nullptr && disposition->operation_id == operation_id)
+        {
+            ++unresolved_disposition_count;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(unresolved_disposition_count == 0);
+
     // The trusted adapter releases the genuine result retained from
     // the original execution.
     execution::AuthoritativeExecutionUpdate authoritative_update = delayed_execution_port->releaseAuthoritativeUpdate();
@@ -2370,7 +2529,6 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_late_authoritative_resolution_preserves
     RELIABLE_AGENT_RUNTIME_REQUIRE(completed_snapshot->attempts.front().attempt_number == original_attempt_number);
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(completed_snapshot->attempts.front().status == ExecutionStatus::SUCCEEDED);
-
     RELIABLE_AGENT_RUNTIME_REQUIRE(completed_snapshot->attempts.front().verification_outcome.has_value());
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(completed_snapshot->attempts.front().verification_outcome.value() == verification::VerificationOutcome::MATCH);
@@ -2434,28 +2592,42 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_late_authoritative_resolution_preserves
     RELIABLE_AGENT_RUNTIME_REQUIRE(active_cooldowns.front().expires_at.has_value());
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(active_cooldowns.front().expires_at.value() == fixture.clock.now() + std::chrono::seconds{30});
+
+    const std::size_t registered_operations_before = fixture.operation_registry.size();
+
+    const ActionProcessingResult cooldown_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(cooldown_result.status == ActionProcessingStatus::ADMISSION_HOLD);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!cooldown_result.operation_id.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(cooldown_result.reason_codes.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(cooldown_result.reason_codes.front() == "LATE_RESOLUTION_COOLDOWN_ACTIVE");
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(cooldown_result.cooldown_remaining_seconds.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(cooldown_result.cooldown_remaining_seconds.value() == 30);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.operation_registry.size() == registered_operations_before);
 }
 
-RELIABLE_AGENT_RUNTIME_TEST_CASE(
-    runtime_verification_unable_to_verify_exhaustion_retains_unresolved_hold)
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_verification_unable_to_verify_exhaustion_retains_unresolved_hold)
 {
-    runVerificationExhaustionScenario(
-        ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISSING,
-        verification::VerificationOutcome::UNABLE_TO_VERIFY
-    );
-}
+       runVerificationExhaustionScenario(
+           ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISSING,
+           verification::VerificationOutcome::UNABLE_TO_VERIFY);
+    }
 
-RELIABLE_AGENT_RUNTIME_TEST_CASE(
-    runtime_verification_error_exhaustion_retains_unresolved_hold)
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_verification_error_exhaustion_retains_unresolved_hold)
 {
-    runVerificationExhaustionScenario(
-        ControlledVerificationWarehouseExecutionPort::EvidenceMode::INVALID_TYPE,
-        verification::VerificationOutcome::ERROR
-    );
-}
+        runVerificationExhaustionScenario(
+            ControlledVerificationWarehouseExecutionPort::EvidenceMode::INVALID_TYPE,
+            verification::VerificationOutcome::ERROR);
+    }
 
 RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_duplicate_attempt_id_does_not_repeat_warehouse_side_effect)
-{
+ {
     std::shared_ptr<DuplicateAttemptWarehouseExecutionPort> duplicate_port;
 
     RuntimeFixture fixture{
@@ -2712,6 +2884,13 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_confirmed_failure_retries_within_config
     {
         const auto result = fixture.runtime_controller->advancePendingOperations();
 
+        if (result.coordination_failure.has_value())
+        {
+           std::cerr << "Coordination failure: "
+                     << result.coordination_failure->detail
+                     << '\n';
+        }
+
         RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
 
         const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
@@ -2779,6 +2958,94 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_confirmed_failure_retries_within_config
     RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 3);
 
     RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 3);
+
+        // Allow all retained Attempt disposition events to pass through
+    // the shared Event Logger pipeline.
+    for (int advancement = 0; advancement < 10; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    const auto history = fixture.storage.getSnapshot();
+
+    std::size_t matching_disposition_count = 0;
+    bool first_disposition_found = false;
+    bool second_disposition_found = false;
+    bool third_disposition_found = false;
+
+    for (const auto& record : history)
+    {
+        const auto& data = record.getEvent().getData();
+
+        if (data.domain != EventDomain::EXECUTION ||
+            data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            continue;
+        }
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition == nullptr || disposition->operation_id != operation_id)
+        {
+            continue;
+        }
+
+        ++matching_disposition_count;
+
+        if (disposition->attempt_id == final_snapshot->attempts[0].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!first_disposition_found);
+            first_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 1);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::FAILED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::NOT_APPLICABLE);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->resulting_lifecycle_state == LifecycleState::READY);
+        }
+        else if (disposition->attempt_id == final_snapshot->attempts[1].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!second_disposition_found);
+            second_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 2);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->execution_status == ExecutionStatus::FAILED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::NOT_APPLICABLE);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->resulting_lifecycle_state == LifecycleState::READY);
+        }
+        else if (disposition->attempt_id == final_snapshot->attempts[2].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!third_disposition_found);
+            third_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 3);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->execution_status == ExecutionStatus::FAILED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::NOT_APPLICABLE);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->resulting_lifecycle_state == LifecycleState::FAILED);
+        }
+        else
+        {
+            // No disposition for this Operation may refer to an
+            // Attempt outside its authoritative Attempt history.
+            RELIABLE_AGENT_RUNTIME_REQUIRE(false);
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 3);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_disposition_found);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_disposition_found);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(third_disposition_found);
 }
 
 
@@ -2796,6 +3063,32 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_unresolved_operation_hold_blocks_new_ac
                     "SKU-1",
                     "LOCATION-A"
                 );
+
+             const ActionIntent invalid_intent{
+                 std::make_shared<warehouse::ReceiveStockAction>(
+                      "SKU-1",
+                      "LOCATION-A",
+                       0),
+                 std::make_shared<warehouse::InventoryQuantityExpectedOutcome>(
+                      "SKU-1",
+                      "LOCATION-A",
+                      5)};
+
+             const ActionProcessingResult rejected_result = fixture.runtime_controller->processAction(invalid_intent);
+
+             RELIABLE_AGENT_RUNTIME_REQUIRE(rejected_result.status == ActionProcessingStatus::REQUEST_REJECTED);
+
+             RELIABLE_AGENT_RUNTIME_REQUIRE(!rejected_result.operation_id.has_value());
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                   std::find(
+                        rejected_result.reason_codes.begin(),
+                        rejected_result.reason_codes.end(),
+                        "WAREHOUSE_ACTION_QUANTITY_ZERO"
+                        ) != rejected_result.reason_codes.end()
+                  );
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.operation_registry.size() == registered_operations_before);
 
             const ActionProcessingResult held_result =
                 fixture.runtime_controller->processAction(
@@ -3082,4 +3375,423 @@ RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_retry_creates_separate_attempt_disposit
     RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 2);
     RELIABLE_AGENT_RUNTIME_REQUIRE(first_disposition_found);
     RELIABLE_AGENT_RUNTIME_REQUIRE(second_disposition_found);
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_disposition_append_failure_retries_same_event)
+{
+    ScriptedDispositionEventStorage scripted_storage{ScriptedDispositionEventStorage::Mode::FAIL_ONCE_THEN_COMMIT};
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        &scripted_storage};
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    // Execute and verify the action. The disposition event is retained.
+    const auto execution_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!execution_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(execution_advancement.execution_results.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(execution_advancement.verification_results.size() == 1);
+
+    // First disposition append is definitely not committed.
+    const auto failed_append_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!failed_append_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(failed_append_advancement.append_attempt_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(failed_append_advancement.append_attempt_result->status == EventAppendAttemptStatus::APPEND_FAILED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 1);
+
+    // The next advancement retries the retained event.
+    const auto retry_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!retry_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(retry_advancement.append_attempt_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        retry_advancement.append_attempt_result->status ==
+        EventAppendAttemptStatus::APPENDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 2);
+
+    // Both append attempts must use exactly the same EventId.
+    const auto& submitted_event_ids = scripted_storage.dispositionEventIds();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(submitted_event_ids.size() == 2);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(submitted_event_ids[0] == submitted_event_ids[1]);
+
+    // Further advancement must not append the confirmed event again.
+    for (int advancement = 0; advancement < 3; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 2);
+
+    // Exactly one disposition record must exist in authoritative history.
+    std::size_t disposition_count = 0;
+
+    for (const auto& record : scripted_storage.getSnapshot())
+    {
+        const auto& data = record.getEvent().getData();
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition != nullptr && disposition->operation_id == operation_id)
+        {
+            ++disposition_count;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                record.getEvent().getEventId().getValue() ==
+                submitted_event_ids[0]);
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(disposition_count == 1);
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_disposition_ambiguous_append_reconciles_same_event)
+{
+    ScriptedDispositionEventStorage scripted_storage{ScriptedDispositionEventStorage::Mode::COMMIT_THEN_REPORT_UNKNOWN};
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        &scripted_storage};
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    const auto execution_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!execution_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(execution_advancement.execution_results.size() == 1);
+
+    // Storage commits the disposition, but reports OUTCOME_UNKNOWN.
+    const auto ambiguous_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!ambiguous_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(ambiguous_advancement.append_attempt_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(ambiguous_advancement.append_attempt_result->status == EventAppendAttemptStatus::OUTCOME_UNKNOWN);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 1);
+
+    // Runtime must reconcile the FIFO head against authoritative storage.
+    const auto reconciliation_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!reconciliation_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciliation_advancement.reconciliation_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reconciliation_advancement.reconciliation_result->status == EventReconciliationStatus::RECONCILED_APPENDED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionQueryCallCount() == 1);
+
+    // Repeated advancement must not resubmit or append the event again.
+    for (int advancement = 0; advancement < 3; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionEventIds().size() == 1);
+
+    // The original committed record must appear exactly once.
+    std::size_t disposition_count = 0;
+
+    for (const auto& record : scripted_storage.getSnapshot())
+    {
+        const auto& data = record.getEvent().getData();
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition != nullptr && disposition->operation_id == operation_id)
+        {
+            ++disposition_count;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                record.getEvent().getEventId().getValue() ==
+                scripted_storage.dispositionEventIds().front());
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(disposition_count == 1);
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_disposition_terminal_append_conflict_activates_coordination_hold)
+{
+    ScriptedDispositionEventStorage scripted_storage{ScriptedDispositionEventStorage::Mode::TERMINAL_CONFLICT};
+
+    RuntimeFixture fixture{
+        "warehouse.receive_stock",
+        GlobalCooldownController::CooldownDuration::zero(),
+        &scripted_storage};
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.status == ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    // The action executes successfully and its disposition is retained.
+    const auto execution_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!execution_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(execution_advancement.execution_results.size() == 1);
+
+    // The disposition append encounters a terminal EventId conflict.
+    const auto conflict_advancement = fixture.runtime_controller->advancePendingOperations();
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!conflict_advancement.coordination_failure.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(conflict_advancement.append_attempt_result.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(conflict_advancement.append_attempt_result->status == EventAppendAttemptStatus::EVENT_ID_CONFLICT);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(scripted_storage.dispositionAppendCallCount() == 1);
+
+    // Runtime must fail closed and reject a subsequent action.
+    const ActionProcessingResult held_result = fixture.runtime_controller->processAction(makeReceiveIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.status == ActionProcessingStatus::ADMISSION_HOLD);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(!held_result.operation_id.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.reason_codes.size() == 1);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(held_result.reason_codes.front() == "RUNTIME_COORDINATION_HOLD_ACTIVE");
+
+    // The conflicting disposition was not committed as a history record.
+    std::size_t disposition_count = 0;
+
+    for (const auto& record : scripted_storage.getSnapshot())
+    {
+        const auto* disposition =
+            std::get_if<OperationAttemptDispositionEvent>(
+                &record.getEvent().getData().payload);
+
+        if (disposition != nullptr && disposition->operation_id == *processing_result.operation_id)
+        {
+            ++disposition_count;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(disposition_count == 0);
+}
+
+RELIABLE_AGENT_RUNTIME_TEST_CASE(runtime_mismatch_retry_creates_separate_attempt_disposition_events)
+{
+    std::shared_ptr<ControlledVerificationWarehouseExecutionPort> controlled_port;
+
+    RuntimeFixture fixture{
+        "warehouse.inspect_inventory",
+        GlobalCooldownController::CooldownDuration::zero(),
+        nullptr,
+        [&controlled_port](
+            warehouse::WarehouseSimulator& simulator)
+            -> std::shared_ptr<execution::EnvironmentExecutionPort>
+        {
+            controlled_port =
+                std::make_shared<ControlledVerificationWarehouseExecutionPort>(
+                    simulator,
+                    ControlledVerificationWarehouseExecutionPort::EvidenceMode::MISMATCH);
+
+            return controlled_port;
+        }
+    };
+
+    const ActionProcessingResult processing_result = fixture.runtime_controller->processAction(makeInspectIntent());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        processing_result.status ==
+        ActionProcessingStatus::PRE_EXECUTION_EVENT_PENDING);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(processing_result.operation_id.has_value());
+
+    const OperationId operation_id = *processing_result.operation_id;
+
+    bool reached_failed = false;
+
+    for (int advancement = 0; advancement < 20; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        if (result.coordination_failure.has_value())
+        {
+           std::cerr << "Mismatch retry coordination failure: "
+                     << result.coordination_failure->detail
+                     << '\n';
+        }
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+
+        const auto snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(snapshot.has_value());
+
+        if (snapshot->lifecycle_state == LifecycleState::FAILED)
+        {
+            reached_failed = true;
+            break;
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(reached_failed);
+
+    const auto final_snapshot = fixture.runtime_controller->getOperationResult(operation_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot.has_value());
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->lifecycle_state == LifecycleState::FAILED);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(final_snapshot->attempts.size() == 3);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(controlled_port->executionCallCount() == 3);
+
+    // All three executions succeeded, but verification mismatched.
+    // The first two retries were approved; the third was rejected
+    // because the configured maximum Attempt count was reached.
+    for (std::size_t index = 0;
+         index < final_snapshot->attempts.size();
+         ++index)
+    {
+        const auto& attempt = final_snapshot->attempts[index];
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.operation_id == operation_id);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.attempt_number == index + 1);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.status == ExecutionStatus::SUCCEEDED);
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(attempt.verification_outcome.has_value());
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(
+            *attempt.verification_outcome ==
+            verification::VerificationOutcome::MISMATCH);
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[0].attempt_id !=
+        final_snapshot->attempts[1].attempt_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[1].attempt_id !=
+        final_snapshot->attempts[2].attempt_id);
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(
+        final_snapshot->attempts[0].attempt_id !=
+        final_snapshot->attempts[2].attempt_id);
+
+    // Allow all three retained disposition events to be appended.
+    for (int advancement = 0; advancement < 10; ++advancement)
+    {
+        const auto result = fixture.runtime_controller->advancePendingOperations();
+
+        RELIABLE_AGENT_RUNTIME_REQUIRE(!result.coordination_failure.has_value());
+    }
+
+    const auto history = fixture.storage.getSnapshot();
+
+    std::size_t matching_disposition_count = 0;
+    bool first_disposition_found = false;
+    bool second_disposition_found = false;
+    bool third_disposition_found = false;
+
+    for (const auto& record : history)
+    {
+        const auto& data = record.getEvent().getData();
+
+        if (data.domain != EventDomain::EXECUTION || data.source != EventSource::RUNTIME_CONTROLLER)
+        {
+            continue;
+        }
+
+        const auto* disposition = std::get_if<OperationAttemptDispositionEvent>(&data.payload);
+
+        if (disposition == nullptr || disposition->operation_id != operation_id)
+        {
+            continue;
+        }
+
+        ++matching_disposition_count;
+
+        if (disposition->attempt_id == final_snapshot->attempts[0].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!first_disposition_found);
+            first_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 1);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::MISMATCH);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->resulting_lifecycle_state == LifecycleState::READY);
+        }
+        else if (disposition->attempt_id == final_snapshot->attempts[1].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!second_disposition_found);
+            second_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 2);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->verification_outcome == verification::VerificationOutcome::MISMATCH);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->resulting_lifecycle_state == LifecycleState::READY);
+        }
+        else if (disposition->attempt_id == final_snapshot->attempts[2].attempt_id)
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(!third_disposition_found);
+            third_disposition_found = true;
+
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->attempt_number == 3);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->execution_status == ExecutionStatus::SUCCEEDED);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(
+                disposition->verification_outcome ==
+                verification::VerificationOutcome::MISMATCH);
+            RELIABLE_AGENT_RUNTIME_REQUIRE(disposition->resulting_lifecycle_state == LifecycleState::FAILED);
+        }
+        else
+        {
+            RELIABLE_AGENT_RUNTIME_REQUIRE(false);
+        }
+    }
+
+    RELIABLE_AGENT_RUNTIME_REQUIRE(matching_disposition_count == 3);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(first_disposition_found);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(second_disposition_found);
+    RELIABLE_AGENT_RUNTIME_REQUIRE(third_disposition_found);
+
+    // Inspection must not mutate inventory.
+    RELIABLE_AGENT_RUNTIME_REQUIRE(fixture.simulator->inventoryQuantity("SKU-1", "LOCATION-A") == 5);
 }

@@ -1,6 +1,8 @@
 #include "runtime/event_logger/event_log_terminal_presenter.hpp"
 #include "runtime/event_logger/event_payload.hpp"
-
+#include <ctime>
+#include <sstream>
+#include <string>
 #include <chrono>
 #include <iomanip>
 #include <ostream>
@@ -65,6 +67,9 @@ const char* eventTypeName(EventType event_type)
 
         case EventType::LATE_RESOLUTION_WARNING:
             return "LATE_RESOLUTION_WARNING";
+
+        case EventType::OPERATION_ATTEMPT_DISPOSITION:
+            return "OPERATION_ATTEMPT_DISPOSITION";
     }
 
     return "UNKNOWN";
@@ -74,6 +79,9 @@ const char* eventTypeName(const EventPayload& payload)
 {
     if (std::holds_alternative<RestrictionRegisteredEvent>(payload))
         return "RESTRICTION_REGISTERED";
+
+    if (std::holds_alternative<OperationAttemptDispositionEvent>(payload))
+        return "OPERATION_ATTEMPT_DISPOSITION";
 
     if (std::holds_alternative<RestrictionReleasedEvent>(payload))
         return "RESTRICTION_RELEASED";
@@ -90,12 +98,42 @@ const char* eventTypeName(const EventPayload& payload)
     return "UNKNOWN";
 }
 
+std::string formatTimestampUtc(const EventTimestamp& timestamp)
+{
+    using namespace std::chrono;
+
+    const auto elapsed = timestamp.time_since_epoch();
+    const auto whole_seconds = floor<seconds>(elapsed);
+
+    const auto millisecond_part = duration_cast<milliseconds>(elapsed - whole_seconds).count();
+
+    const EventTimestamp seconds_timestamp{whole_seconds};
+
+    const std::time_t raw_time = system_clock::to_time_t(seconds_timestamp);
+
+    std::tm utc_time{};
+
+    if (gmtime_r(&raw_time, &utc_time) == nullptr)
+    {
+        return "INVALID_TIMESTAMP";
+    }
+
+    std::ostringstream formatted;
+
+    formatted << std::put_time(&utc_time, "%Y-%m-%dT%H:%M:%S")
+              << '.'
+              << std::setw(3) << std::setfill('0') << millisecond_part
+              << 'Z';
+
+    return formatted.str();
+}
+
 void renderEventRecords(const EventHistorySnapshot& records, std::ostream& output)
 {
     output << "--------------------------------------------------------------------------------\n";
     output << std::left
            << std::setw(10) << "SEQUENCE"
-           << std::setw(28) << "TIMESTAMP_MS"
+           << std::setw(28) << "TIMESTAMP_UTC"
            << std::setw(24) << "DOMAIN"
            << std::setw(32) << "SOURCE"
            << "EVENT TYPE\n";
@@ -107,12 +145,11 @@ void renderEventRecords(const EventHistorySnapshot& records, std::ostream& outpu
         const PendingEvent& event = record.getEvent();
         const EventData& data = event.getData();
 
-        const auto timestamp_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(event.getTimestamp().time_since_epoch()).count();
+        const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(event.getTimestamp().time_since_epoch()).count();
 
         output << std::left
                << std::setw(10) << record.getAppendSequence()
-               << std::setw(28) << timestamp_ms
+               << std::setw(28) << formatTimestampUtc(event.getTimestamp())
                << std::setw(24) << domainName(data.domain)
                << std::setw(32) << sourceName(data.source)
                << eventTypeName(data.payload)
@@ -224,6 +261,7 @@ void EventLogTerminalPresenter::renderEventTypeOptions(std::ostream& output) con
     output << "3. RESTRICTION_EXPIRED\n";
     output << "4. EXECUTION_AUTHORIZATION_INTENT\n";
     output << "5. LATE_RESOLUTION_WARNING\n";
+    output << "6. OPERATION_ATTEMPT_DISPOSITION\n";
 }
 
 void EventLogTerminalPresenter::renderHistoricalRecords(const HistoricalEventRecordsView& view, std::ostream& output) const

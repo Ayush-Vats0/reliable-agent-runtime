@@ -152,3 +152,34 @@ target_compile_features(tests
     PRIVATE
         cxx_std_17
 )
+
+# ------------------------------------------------------------
+# Application executable
+# ------------------------------------------------------------
+
+add_executable(runtime_app
+    app/main.cpp
+    app/application.cpp
+    app/cli/command_loop.cpp
+    app/cli/warehouse_command_handler.cpp
+)
+
+set_target_properties(runtime_app
+    PROPERTIES
+        OUTPUT_NAME "runtime-app"
+)
+
+target_include_directories(runtime_app
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app
+)
+
+target_compile_features(runtime_app
+    PRIVATE
+        cxx_std_17
+)
+
+target_link_libraries(runtime_app
+    PRIVATE
+        runtime
+)

@@ -363,11 +363,11 @@ void printReconciliationResults(const std::vector<runtime::ReconciliationAttempt
 }
 
 void submitActionIntent(
-    runtime::RuntimeController& runtime_controller,
+    app::RuntimeApplicationInterface& runtime_interface,
     const runtime::ActionIntent& intent,
     std::ostream& output)
 {
-    const runtime::ActionProcessingResult result = runtime_controller.processAction(intent);
+    const runtime::ActionProcessingResult result = runtime_interface.submitAction(intent);
 
     output
         << "\nRuntime submission result: "
@@ -397,7 +397,7 @@ void submitActionIntent(
 
     // Advance the runtime once. Further progress remains explicit
     // through the CLI's future "advance" command.
-    const runtime::AdvancePendingOperationsResult advancement = runtime_controller.advancePendingOperations();
+    const runtime::AdvancePendingOperationsResult advancement = runtime_interface.advancePendingOperations();
 
     output << "\nOne runtime advancement completed.\n";
 
@@ -413,9 +413,7 @@ void submitActionIntent(
         << '\n';
 
     printExecutionResults(advancement.execution_results, output);
-
     printVerificationResults(advancement.verification_results, output);
-
     printReconciliationResults(advancement.reconciliation_results, output);
 
     if (advancement.coordination_failure.has_value())
@@ -526,11 +524,11 @@ const char* barrierStateName(runtime::PreExecutionBarrierState state)
 
 
 WarehouseCommandHandler::WarehouseCommandHandler(
-    runtime::RuntimeController& runtime_controller,
+    app::RuntimeApplicationInterface& runtime_interface,
     const runtime::warehouse::WarehouseSimulator& warehouse_simulator,
     runtime::IEventHistoryReader& event_history_reader
 ) noexcept
-    : runtime_controller_(runtime_controller),
+    : runtime_interface_(runtime_interface),
       warehouse_simulator_(warehouse_simulator),
       event_history_reader_(event_history_reader)
 {
@@ -696,7 +694,7 @@ bool WarehouseCommandHandler::handleCommand(
             )
         };
 
-        submitActionIntent(runtime_controller_, intent, output);
+        submitActionIntent(runtime_interface_, intent, output);
         return true;
     }
 
@@ -742,7 +740,7 @@ bool WarehouseCommandHandler::handleCommand(
             )
         };
 
-        submitActionIntent(runtime_controller_, intent, output);
+        submitActionIntent(runtime_interface_, intent, output);
         return true;
     }
 
@@ -788,7 +786,7 @@ bool WarehouseCommandHandler::handleCommand(
             )
         };
 
-        submitActionIntent(runtime_controller_, intent, output);
+        submitActionIntent(runtime_interface_, intent, output);
         return true;
     }
 
@@ -840,7 +838,7 @@ bool WarehouseCommandHandler::handleCommand(
             )
         };
 
-        submitActionIntent(runtime_controller_, intent, output);
+        submitActionIntent(runtime_interface_, intent, output);
         return true;
     }
 
@@ -860,7 +858,7 @@ bool WarehouseCommandHandler::handleCommand(
             return true;
         }
 
-        const runtime::AdvancePendingOperationsResult result = runtime_controller_.advancePendingOperations();
+        const runtime::AdvancePendingOperationsResult result = runtime_interface_.advancePendingOperations();
 
         output << "\nRuntime Advancement Report\n";
         output << "---------------------------\n";
@@ -951,7 +949,7 @@ bool WarehouseCommandHandler::handleCommand(
 
         const runtime::OperationId operation_id{tokens[1]};
 
-        const auto snapshot = runtime_controller_.getOperationResult(operation_id);
+        const auto snapshot = runtime_interface_.getOperationSnapshot(operation_id);
 
         if (!snapshot.has_value())
         {

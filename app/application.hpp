@@ -20,6 +20,7 @@
 #include "infrastructure/steady_clock.hpp"
 #include "infrastructure/sequential_identifier_provider.hpp"
 #include "infrastructure/sequential_event_id_provider.hpp"
+#include "runtime_application_interface.hpp"
 #include <memory>
 #include <chrono>
 
@@ -73,6 +74,9 @@ private:
 
     // Constructed last; destroyed first
     std::unique_ptr<runtime::RuntimeController> runtime_controller_;
+
+    // Constructed after Runtime Controller; destroyed before it.
+    std::unique_ptr<RuntimeApplicationInterface> runtime_interface_;
 };
 
 } // namespace app

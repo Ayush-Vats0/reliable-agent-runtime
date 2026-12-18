@@ -14,10 +14,6 @@ cmake-build-*/
 .DS_Store
 Thumbs.db
 
-#bash scripts
-*.sh
-
 #temp files
 *.zip
 temp/
-tree.txt

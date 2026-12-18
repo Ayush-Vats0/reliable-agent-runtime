@@ -152,24 +152,6 @@ bool readInteractiveCommand(
         // Ctrl+C: cancel the current input line.
         if (character == '\x03')
         {
-           current_command.clear();
-           unfinished_command.clear();
-
-           history_position = history.size();
-           unfinished_command_saved = false;
-
-           output << "\r\033[2K"
-                  << "^C\n"
-                  << std::flush;
-
-           output << prompt << std::flush;
-
-           continue;
-         }
-
-        // Ctrl+C: cancel the current input line.
-        if (character == '\x03')
-        {
             current_command.clear();
             unfinished_command.clear();
 
@@ -179,6 +161,18 @@ bool readInteractiveCommand(
             output << "\r\033[2K^C\n"
                    << prompt
                    << std::flush;
+
+            continue;
+        }
+
+        // Ctrl+D: exit when the current line is empty.
+        if (character == '\x04')
+        {
+            if (current_command.empty())
+            {
+                output << '\n';
+                return false;
+            }
 
             continue;
         }

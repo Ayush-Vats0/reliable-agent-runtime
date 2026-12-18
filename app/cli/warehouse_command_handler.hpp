@@ -2,8 +2,8 @@
 #define APP_WAREHOUSE_COMMAND_HANDLER_HPP
 
 #include "runtime/event_logger/event_history_reader.hpp"
-#include "runtime/runtime_controller/runtime_controller.hpp"
 #include "runtime/simulated_environment/warehouse_simulator.hpp"
+#include "runtime_application_interface.hpp"
 
 #include <iosfwd>
 #include <string>
@@ -15,7 +15,7 @@ class WarehouseCommandHandler final
 {
 public:
     WarehouseCommandHandler(
-        runtime::RuntimeController& runtime_controller,
+        app::RuntimeApplicationInterface& runtime_interface,
         const runtime::warehouse::WarehouseSimulator& warehouse_simulator,
         runtime::IEventHistoryReader& event_history_reader
     ) noexcept;
@@ -35,7 +35,7 @@ public:
     );
 
 private:
-    runtime::RuntimeController& runtime_controller_;
+    app::RuntimeApplicationInterface& runtime_interface_;
 
     const runtime::warehouse::WarehouseSimulator& warehouse_simulator_;
 

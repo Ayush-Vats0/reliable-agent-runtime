@@ -5,7 +5,6 @@
 #include <vector>
 #include <iostream>
 #include "cli/command_loop.hpp"
-#include <iostream>
 
 namespace app
 {
@@ -109,19 +108,24 @@ Application::Application()
             recovery_configuration_,
             reconciliation_configuration_
         );
+
+     runtime_interface_ =
+         std::make_unique<RuntimeApplicationInterface>(
+             *runtime_controller_
+        );
 }
 
 void Application::run()
 {
-    if (!runtime_controller_)
+    if (!runtime_controller_ || !runtime_interface_)
     {
         throw std::runtime_error(
-            "Application cannot run: Runtime Controller is not initialized."
+            "Application cannot run: Runtime interface is not initialized."
         );
     }
 
     cli::WarehouseCommandHandler command_handler{
-        *runtime_controller_,
+        *runtime_interface_,
         *warehouse_simulator_view_,
         event_storage_
     };
